@@ -8,7 +8,6 @@ The Holistic Electricity Model (HEM) is a computational framework for analyzing 
 - Clone this repository
 - Prepare the model input data by cloning the [HolisticElectricityModelData.jl repository](https://https://github.com/glomalin/HolisticElectricityModelData.jl) and following the instructions. (Users can also generate their own input data as long as it is in a compatible format.)
 
-
 ### Installation
 
 #### NREL HPC Instructions
@@ -124,7 +123,31 @@ interesting or would like to make a contribution.
 
 ### Running Tests
 
-Specify a scenario you want to test by modifying hem_config.yaml file accordingly. Currently the model outputs available to test against need to be generated in the `test/driver_outputs/ba_1_base_2018_future_2_ipps_1` directory by running the create_run_inputs.jl script in HolisticElectricityModelData.jl. The output_path would need to be uppdated to the appropriate location along with input parameters:
+The tests use their own environment in `test/`. Set it up once from the repository root:
+
+```bash
+> julia --project=test -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
+```
+
+If Xpress is not installed, this prints `Error building Xpress: Unable to locate Xpress installation`. You can ignore that error: the Xpress solver tests are skipped when Xpress or its license is unavailable.
+
+Then, from the repository root, run all enabled tests:
+
+```bash
+> julia --project=test test/runtests.jl
+```
+
+or only some test files, named without the `.jl` extension:
+
+```bash
+> julia --project=test test/runtests.jl test_end_year test_agent_methods
+```
+
+`runtests.jl` runs the Aqua package checks and then every `test/test_*.jl` file except those listed in `DISABLED_TEST_FILES`. The enabled tests use only the small inputs in `test/data/`; `test_end_year.jl` and `test_agent_methods.jl` use the fixture in `test/data/hem_data_minimal/`. The Gurobi and Xpress tests in `test_solver_constructors.jl` run only where that solver and a license are available (on Kestrel, run the tests inside a SLURM job that requests a Gurobi license to include the Gurobi tests). Elsewhere they are skipped, which Julia's test summary reports as "Broken".
+
+#### Disabled: `test_hem.jl`
+
+`test_hem.jl` compares model runs against expected outputs that are not in this repository. To use `test_hem.jl`, generate the expected outputs in `test/driver_outputs/ba_1_base_2018_future_2_ipps_1` by running the create_run_inputs.jl script in HolisticElectricityModelData.jl, with its output_path set to that location and these input parameters:
 
 ```
 ba = ["p13"]
@@ -135,12 +158,13 @@ future_years_len = length(future_years)
 ipp_number = 1
 ```
 
-The option names printed in the `test/driver_outputs/ba_1_base_2018_future_2_ipps_1/Results_...` directory names indicate what sets of HEMOptions and RegulatoryOptions can be tested against.
+The option names in the `Results_...` directory names under that folder show which sets of HEMOptions and RegulatoryOptions can be tested against. Then remove `test_hem.jl` from `DISABLED_TEST_FILES` in `test/runtests.jl`, or run it directly:
 
-Then, to run all tests:
 ```bash
 > julia --project=test
 julia> include("test/test_hem.jl")
 ```
+
+## Acknowledgements
 
 NREL Software Record SWR-21-62 "HEM (HolisticElectricityModel.jl)"
