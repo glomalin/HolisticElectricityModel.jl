@@ -34,6 +34,38 @@ else
     @test_skip "Xpress model from AnySolver"
 end
 
+# The Gurobi tests need a Gurobi installation and license (on Kestrel, run them inside a SLURM
+# job that requests one); skip them where either is missing. They cover the optimizer factory
+# that model runs use, get_optimizer_for_solver(:Gurobi).
+gurobi_available = try
+    get_optimizer_for_solver(:Gurobi)
+    true
+catch
+    false
+end
+
+if gurobi_available
+    @testset "Gurobi optimizers use deterministic settings" begin
+        gurobi_param(optimizer, name) = MOI.get(optimizer, MOI.RawOptimizerAttribute(name))
+        try
+            set_solver_threads!(nothing)
+            @test gurobi_param(get_optimizer_for_solver(:Gurobi), "Method") == 4
+            @test gurobi_param(get_optimizer_for_solver(:Gurobi), "Threads") == 0  # Gurobi's automatic default
+            set_solver_threads!(2)
+            @test gurobi_param(get_optimizer_for_solver(:Gurobi), "Threads") == 2
+            # attributes set for a particular model take precedence
+            attr = JuMP.optimizer_with_attributes(() -> get_optimizer_for_solver(:Gurobi), "Method" => 1)
+            @test JuMP.get_attribute(HEM.make_jump_model(attr), "Method") == 1
+            test_anysolver_model(:Gurobi)
+        finally
+            set_solver_threads!(nothing)
+        end
+    end
+else
+    @info "Gurobi is not available (not installed or no license); skipping Gurobi solver tests."
+    @test_skip "Gurobi optimizers use deterministic settings"
+end
+
 @testset "Make JuMP model" begin
     attr = JuMP.optimizer_with_attributes(Ipopt.Optimizer, "tol" => 1e-6, "print_level" => 0)
     model = HEM.make_jump_model(attr)

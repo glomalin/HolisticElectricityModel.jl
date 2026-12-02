@@ -145,7 +145,10 @@ function _initialize_optimizer_gurobi()
         Gurobi.Optimizer(GUROBI_ENV)
     end
     for (name, value) in GUROBI_PARAMS
-        MOI.set(optimizer, MOI.RawOptimizerAttribute(name), value)
+        # invokelatest: if the @eval above is what first imported Gurobi, Gurobi's MOI.set
+        # methods are newer than this function's world age and a direct call would hit MOI's
+        # "not supported" fallback.
+        Base.invokelatest(MOI.set, optimizer, MOI.RawOptimizerAttribute(name), value)
     end
     return optimizer
 end
