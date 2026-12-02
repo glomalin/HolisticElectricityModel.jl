@@ -15,9 +15,11 @@ Working plan for https://github.com/glomalin/HolisticElectricityModel.jl/issues/
 - [x] Step 5: fail-fast validation of agent/option method coverage (`check_agent_methods`, called at the start of `solve_equilibrium_problem!`; `test/test_agent_methods.jl`). Real agents from MARKET-2.5 scenarios 1/3/5/7 and B3-B5 pass
 - [x] R-B2 comparison (WM refactor equivalence): `Results_bench_B2_refactor_thru2023` matches the WM scenario-1 `_thru2027` run in every file for years <= 2023 (scenario-1 job 20017025 completed 2026-11-20)
 - [x] Full-horizon reruns of MARKET-2.5 scenarios 7, 8 (VIU) via `scenarios/run-baseline.sh` at eae33e8: both completed through 2036 (jobs 20021235, 20021238; 2026-11-20) and write DER, BTM storage, x_green_sub and green_tech_buildout outputs
-- [ ] Scenarios 3, 4 (WM, `end_year: 2027` because of the 2028 IPP MPPDC infeasibility): submitted 2026-12-01 (jobs 20162244, 20162245)
+- [x] Scenario 4 (WM, ExcessMarginalCost, SupplyChoice, `end_year: 2027`): completed 2026-12-01 (job 20162245); all outputs written, green subscriptions 4.81 TWh (2021) to 6.00 TWh (2027)
+- [ ] Scenario 3 (WM, ExcessRetailRate, SupplyChoice, `end_year: 2027`): failed in 2027 with the #62 MPPDC infeasibility (job 20162244; `iis_model_2027.txt`; details in a #62 comment). 2021-2026 solved but no results were saved. Rerun with `end_year: 2026`, possibly after saving results on failure
+- [x] Check that the post-PR-review solver changes (commits 7090d15-97c5481) don't change results: scenario-7 through 2023 from ee0b47f (`configs-bench/V-S7.yaml`, job 20162909) matches the full eae33e8 scenario-7 run in every file
 - [ ] Clean up benchmark result dirs and the `HEM-baseline` worktree after R-B2; decide whether to commit MARKET-2.5 changes (solver_threads, `--threads`, compare_results.jl, run-baseline.sh, README)
-- [ ] Separate follow-up: IPP MPPDC upper level INFEASIBLE_OR_UNBOUNDED in 2028 for WM scenario-1/2 (`iis_model_2028.txt`)
+- [ ] Separate follow-up (#62): IPP MPPDC upper level INFEASIBLE_OR_UNBOUNDED in 2028 for WM scenario-1/2 (`iis_model_2028.txt`) and in 2027 for scenario-3 (`iis_model_2027.txt`)
 
 Reproducibility (found and fixed between Steps 1 and 2): identical runs used to differ because
 Gurobi's default LP method is a non-deterministic concurrent race (simplex vs barrier), which
