@@ -50,7 +50,7 @@ Run the loop over the minimal data (loaded fresh, since the loop mutates `index_
 given agents, in a temporary output directory. Return the error thrown, or `nothing`. If
 `check_output` is given, it is called with the output directory before it is deleted.
 """
-function run_loop(agents...; max_iter=1, end_year=nothing, check_output=dir -> nothing)
+function solve_with_dummies(agents...; max_iter=1, end_year=nothing, check_output=dir -> nothing)
     model_data = HEMData(MINIMAL_DATA_DIR)
     agents_and_opts = HEM.AgentAndOptions[HEM.AgentAndOptions(a, HEM.NullAgentOptions()) for a in agents]
     mktempdir() do export_dir
@@ -71,14 +71,14 @@ end
     # the well-formed agent comes first, so without an up-front check it would be solved
     # before the run reached the agent without a method
     good = DummyAgent()
-    err = run_loop(good, AgentWithoutMethod())
+    err = solve_with_dummies(good, AgentWithoutMethod())
     @test err isa ErrorException
     @test occursin("AgentWithoutMethod", sprint(showerror, err))
     @test isempty(good.years)  # failed before any agent was solved
 end
 
 @testset "end_year" begin
-    solved_years(end_year) = (agent = DummyAgent(); run_loop(agent; end_year); agent.years)
+    solved_years(end_year) = (agent = DummyAgent(); solve_with_dummies(agent; end_year); agent.years)
     # the loop stops after end_year
     @test solved_years(nothing) == [2021, 2022, 2023]
     @test solved_years(2022) == [2021, 2022]
@@ -103,7 +103,7 @@ end
         (:error, r"Run failed while solving the window starting in 2022"),
         (:error, r"Could not save results for .*DummyAgent"),
         match_mode = :any,
-        run_loop(recorder, failing; check_output=dir -> begin
+        solve_with_dummies(recorder, failing; check_output=dir -> begin
             saved_years = read(joinpath(dir, "recorder_years.txt"), String)
             run_failed = read(joinpath(dir, HEM.RUN_FAILED_FILENAME), String)
         end),
@@ -117,8 +117,8 @@ end
 
 @testset "max_iter" begin
     # single pass: convergence is not checked
-    @test isnothing(run_loop(DummyAgent(diff=1.0); max_iter=1))
+    @test isnothing(solve_with_dummies(DummyAgent(diff=1.0); max_iter=1))
     # more than one iteration: a year that does not converge fails the run
-    err = @test_logs (:error, r"Run failed") match_mode = :any run_loop(DummyAgent(diff=1.0); max_iter=2)
+    err = @test_logs (:error, r"Run failed") match_mode = :any solve_with_dummies(DummyAgent(diff=1.0); max_iter=2)
     @test err isa ErrorException && occursin("Did not converge in 2 iterations", err.msg)
 end
