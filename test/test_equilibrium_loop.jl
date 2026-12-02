@@ -92,3 +92,25 @@ end
     # output dir suffix, without creating a subdirectory from a trailing separator
     @test HEM.end_year_output_dir("Results/", 2022) == "Results_thru2022"
 end
+
+@testset "save results on failure" begin
+    # the recorder is solved before the failing agent in each year; the failing agent also
+    # cannot save, which must not hide the original error
+    recorder = DummyAgent(id="recorder")
+    failing = DummyAgent(id="failing", fail_year=2022, fail_save=true)
+    saved_years = run_failed = nothing
+    err = @test_logs(
+        (:error, r"Run failed while solving the window starting in 2022"),
+        (:error, r"Could not save results for .*DummyAgent"),
+        match_mode = :any,
+        run_loop(recorder, failing; check_output=dir -> begin
+            saved_years = read(joinpath(dir, "recorder_years.txt"), String)
+            run_failed = read(joinpath(dir, HEM.RUN_FAILED_FILENAME), String)
+        end),
+    )
+    @test err isa ErrorException && err.msg == "failing failed to solve 2022"
+    # the recorder's results are saved, including the partial year
+    @test saved_years == "2021,2022"
+    @test occursin("complete through the window starting in 2021", run_failed)
+    @test occursin("failing failed to solve 2022", run_failed)
+end
