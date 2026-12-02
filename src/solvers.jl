@@ -99,7 +99,6 @@ function import_gurobi()
     try
         @eval Main begin
             import Gurobi
-            return Gurobi.Env()
         end
     catch
         error("The Gurobi optimizer must be installed.")
