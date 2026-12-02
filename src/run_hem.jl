@@ -137,6 +137,9 @@ Solve the problem with the given inputs.
   `end_year` is at or after the last simulation year, it is ignored (with a log message) and all
   years are solved. Otherwise it must be one of the simulation years. Defaults to `nothing`
   (solve all years).
+- `before_solve::Function`: Called with the resolved output directory after it is created and
+  before solving starts, e.g. to save the run configuration there so it is kept even if the
+  run fails. Defaults to doing nothing.
 """
 function run_hem(
     input_dir::AbstractString,
@@ -150,6 +153,7 @@ function run_hem(
     delta_t::Int = 4,
     year_start::Int = 2020,
     end_year::Union{Int, Nothing} = nothing,
+    before_solve::Function = output_dir -> nothing,
 )
     model_data = HEMData(input_dir;
         year_start=year_start,
@@ -181,6 +185,7 @@ function run_hem(
 
     try
         @info "Output directory: $(output_dir)"
+        before_solve(output_dir)
         solve_equilibrium_problem!(
             options,
             model_data,

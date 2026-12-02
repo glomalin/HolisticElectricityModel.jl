@@ -61,6 +61,11 @@ agent_options = get_agent_options(config, hem_opts, solver)
 
 jump_model = []
 
+# Saved to the output directory before solving starts, so the configuration is kept even if
+# the run fails.
+save_run_config(dir) =
+    save_config(solver, input_dir, hem_opts, agent_options, dir; end_year, solver_threads)
+
 # Run HEM
 resolved_output_dir = run_hem(
     input_dir,
@@ -70,15 +75,6 @@ resolved_output_dir = run_hem(
     jump_model=jump_model,
     output_dir=output_dir,
     end_year=end_year,
-)
-
-save_config(
-    solver,
-    input_dir,
-    hem_opts,
-    agent_options,
-    resolved_output_dir;
-    end_year=end_year,
-    solver_threads=solver_threads,
+    before_solve=save_run_config,
 )
 # ------------------------------------------------------------------------------
