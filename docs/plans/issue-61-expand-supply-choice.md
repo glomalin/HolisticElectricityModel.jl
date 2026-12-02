@@ -14,7 +14,8 @@ Working plan for https://github.com/glomalin/HolisticElectricityModel.jl/issues/
 - [x] Step 4.4: StandalonePVOnly path never updated total_der_capacity_my / total_pv_only_capacity_my, which the VIU utility reads. Fixed; in B4 (VIU StandalonePVOnly + SupplyChoice) cumulative DER seen by the utility rises 25/44/83% in 2021/22/23, revenue requirement falls 2.1/3.4% and emissions 4.3/10.5% in 2022/23
 - [x] Step 5: fail-fast validation of agent/option method coverage (`check_agent_methods`, called at the start of `solve_equilibrium_problem!`; `test/test_agent_methods.jl`). Real agents from MARKET-2.5 scenarios 1/3/5/7 and B3-B5 pass
 - [x] R-B2 comparison (WM refactor equivalence): `Results_bench_B2_refactor_thru2023` matches the WM scenario-1 `_thru2027` run in every file for years <= 2023 (scenario-1 job 20017025 completed 2026-11-20)
-- [ ] Full-horizon reruns of MARKET-2.5 scenarios 7, 8 (VIU) via `scenarios/run-baseline.sh` (worktree moved to the Step 5 commit), then 3, 4 (WM, `end_year: 2027` because of the 2028 IPP MPPDC infeasibility)
+- [x] Full-horizon reruns of MARKET-2.5 scenarios 7, 8 (VIU) via `scenarios/run-baseline.sh` at eae33e8: both completed through 2036 (jobs 20021235, 20021238; 2026-11-20) and write DER, BTM storage, x_green_sub and green_tech_buildout outputs
+- [ ] Scenarios 3, 4 (WM, `end_year: 2027` because of the 2028 IPP MPPDC infeasibility): submitted 2026-12-01 (jobs 20162244, 20162245)
 - [ ] Clean up benchmark result dirs and the `HEM-baseline` worktree after R-B2; decide whether to commit MARKET-2.5 changes (solver_threads, `--threads`, compare_results.jl, run-baseline.sh, README)
 - [ ] Separate follow-up: IPP MPPDC upper level INFEASIBLE_OR_UNBOUNDED in 2028 for WM scenario-1/2 (`iis_model_2028.txt`)
 
