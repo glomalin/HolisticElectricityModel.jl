@@ -140,10 +140,10 @@ Then, from the repository root, run all enabled tests:
 or only some test files, named without the `.jl` extension:
 
 ```bash
-> julia --project=test test/runtests.jl test_end_year test_agent_methods
+> julia --project=test test/runtests.jl test_equilibrium_loop test_solvers
 ```
 
-`runtests.jl` runs the Aqua package checks and then every `test/test_*.jl` file except those listed in `DISABLED_TEST_FILES`. The enabled tests use only the small inputs in `test/data/`; `test_end_year.jl` and `test_agent_methods.jl` use the fixture in `test/data/hem_data_minimal/`. The Gurobi and Xpress tests in `test_solver_constructors.jl` run only where that solver and a license are available (on Kestrel, run the tests inside a SLURM job that requests a Gurobi license to include the Gurobi tests). Elsewhere they are skipped, which Julia's test summary reports as "Broken".
+`runtests.jl` runs the Aqua package checks and then every `test/test_*.jl` file except those listed in `DISABLED_TEST_FILES`. Test files are organized by area (e.g. `test_equilibrium_loop.jl` for the simulation loop in `solve_equilibrium_problem!`, `test_solvers.jl` for `src/solvers.jl`); add new tests to the matching file rather than creating a new one. The enabled tests use only the small inputs in `test/data/`; `test_equilibrium_loop.jl` uses the fixture in `test/data/hem_data_minimal/`. The Gurobi and Xpress tests in `test_solvers.jl` run only where that solver and a license are available (on Kestrel, run the tests inside a SLURM job that requests a Gurobi license to include the Gurobi tests). Elsewhere they are skipped, which Julia's test summary reports as "Broken".
 
 #### Disabled: `test_hem.jl`
 
