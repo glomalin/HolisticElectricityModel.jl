@@ -7,9 +7,6 @@ module HolisticElectricityModel
 
 # Meta
 export HEMSolver
-export XpressSolver
-export GurobiSolver
-export IpoptSolver
 export import_gurobi
 export import_ipopt
 export import_xpress
