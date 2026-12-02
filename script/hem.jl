@@ -61,7 +61,7 @@ agent_options = get_agent_options(config, hem_opts, solver)
 
 jump_model = []
 
-# Saved to the output directory before solving starts, so the configuration is kept even if
+# Save the config to the output directory before solving starts, so that it is kept even if
 # the run fails.
 save_run_config(dir) =
     save_config(solver, input_dir, hem_opts, agent_options, dir; end_year, solver_threads)
