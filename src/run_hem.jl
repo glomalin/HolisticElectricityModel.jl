@@ -123,7 +123,10 @@ Solve the problem with the given inputs.
 - `ipp_options::IPPOptions`: Independent Power Producer options. Defaults to NullAgentOptions.
 - `regulator_options::RegulatorOptions`: Regulator options. Defaults to NullAgentOptions.
 - `utility_options::RegulatorOptions`: Regulator options. Defaults to NullAgentOptions.
-- `max_iterations::Int`: Max number of iterations to attempt a solution. Defaults to 100.
+- `max_iterations::Int`: Maximum number of iterations per simulation year. Defaults to 1: each
+  year is solved once, without iterating to convergence (single-pass mode; see
+  https://github.com/glomalin/HolisticElectricityModel.jl/issues/9). With more than 1, the run
+  fails if a year has not converged after that many iterations.
 - `window_length::Int`:
 - `force::Bool`: If true, overwrite results if a directory already exists.
 - `jump_model::Any`: Jump model to use for the simulation.

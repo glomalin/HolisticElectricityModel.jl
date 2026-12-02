@@ -114,3 +114,11 @@ end
     @test occursin("complete through the window starting in 2021", run_failed)
     @test occursin("failing failed to solve 2022", run_failed)
 end
+
+@testset "max_iter" begin
+    # single pass: convergence is not checked
+    @test isnothing(run_loop(DummyAgent(diff=1.0); max_iter=1))
+    # more than one iteration: a year that does not converge fails the run
+    err = @test_logs (:error, r"Run failed") match_mode = :any run_loop(DummyAgent(diff=1.0); max_iter=2)
+    @test err isa ErrorException && occursin("Did not converge in 2 iterations", err.msg)
+end

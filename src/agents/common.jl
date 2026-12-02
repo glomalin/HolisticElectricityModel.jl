@@ -565,7 +565,10 @@ Arguments:
 - `hem_opts::HEMOptions`: Options for the model.
 - `agents_and_opts::Vector{AgentAndOptions}`: Vector of agents and their options.
 - `export_file_path::AbstractString`: Path to export the results.
-- `max_iter::Int64`: Maximum number of iterations to solve the problem. Set in `run_hem`.
+- `max_iter::Int64`: Maximum number of iterations per window. With 1, each window is solved
+  once without checking convergence (single-pass mode). With more than 1, the run fails if a
+  window has not converged (maximum difference < `model_data.epsilon`) after `max_iter`
+  iterations. Set in `run_hem`.
 - `window_length::Int64`: Length of the window for the simulation. Set in `run_hem`.
 - `jump_model::Any`: Jump model to use for the simulation. Iniitialized in `run_hem`.
 - `end_year::Union{Int, Nothing}`: If set, stop before solving any window that starts after
@@ -609,8 +612,9 @@ function solve_equilibrium_problem!(
                 model_data.index_y.elements =
                     model_data.index_y_fix.elements[w:(w+window_length-1)]
                 i = 0
+                converged = false
                 diff_iter = []
-                for i in 1:max_iter
+                for outer i in 1:max_iter
                     diff_vec = []
 
                     for (agent, options) in iter_agents_and_options(store)
@@ -646,12 +650,20 @@ function solve_equilibrium_problem!(
                     @info "Iteration $i value vector: $diff_iter"
 
                     if diff < model_data.epsilon
+                        converged = true
                         break
                     end
                 end
 
-                i >= max_iter && error("Reached max iterations $max_iter with no solution")
-                @info "Problem solved!"
+                if converged
+                    @info "Converged in $i iteration(s)."
+                elseif max_iter == 1
+                    # single-pass (simulation) mode: each year is solved once, without
+                    # iterating to convergence
+                    @info "Single pass (max_iter = 1), convergence not checked. Value: $(last(diff_iter))"
+                else
+                    error("Did not converge in $max_iter iterations: last value $(last(diff_iter)) >= epsilon $(model_data.epsilon)")
+                end
 
                 update_cumulative!(model_data, agents_and_opts)
                 last_completed_year = window_start_year
