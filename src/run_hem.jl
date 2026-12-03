@@ -143,6 +143,13 @@ Solve the problem with the given inputs.
 - `before_solve::Function`: Called with the resolved output directory after it is created and
   before solving starts, e.g. to save the run configuration there so it is kept even if the
   run fails. Defaults to doing nothing.
+
+Before calling `before_solve`, writes `run_info.yaml` to the output directory with
+`status: running`, the start time and the run's provenance (see `run_provenance`; `end_year`
+is recorded as resolved, so `null` if all years are solved). When the run ends, the file is
+updated with `status: complete` and `last_completed_year` (the start year of the last window
+solved), or `status: failed` and the error (see `save_results_after_failure`); a failure in
+`before_solve` or elsewhere outside the year loop leaves `failed_year` null.
 """
 function run_hem(
     input_dir::AbstractString,
@@ -167,8 +174,9 @@ function run_hem(
 
     agents_and_opts = create_agents_and_opts(input_dir, model_data, agent_options, options)
 
+    file_prefix = get_file_prefix(options, agents_and_opts)
     if isnothing(output_dir)
-        output_dir = joinpath(input_dir, get_file_prefix(options, agents_and_opts))
+        output_dir = joinpath(input_dir, file_prefix)
     end
     output_dir = end_year_output_dir(output_dir, end_year)
     
@@ -188,8 +196,12 @@ function run_hem(
 
     try
         @info "Output directory: $(output_dir)"
+        write_run_info(
+            output_dir,
+            run_provenance(; input_dir, output_dir, file_prefix, delta_t, year_start, end_year),
+        )
         before_solve(output_dir)
-        solve_equilibrium_problem!(
+        last_completed_year = solve_equilibrium_problem!(
             options,
             model_data,
             agents_and_opts,
@@ -199,9 +211,41 @@ function run_hem(
             jump_model,
             end_year,
         )
+        update_run_info(
+            output_dir;
+            status = "complete",
+            finished_at = utc_timestamp(),
+            last_completed_year = last_completed_year,
+        )
+    catch
+        record_run_failure(output_dir, current_exceptions())
+        rethrow()
     finally
         close(logger)
     end
 
     return output_dir
+end
+
+"""
+Record in `run_info.yaml` that the run in `output_dir` failed: set `status: failed`,
+`finished_at` and `error`, keeping the other fields. If the error happened in the year loop,
+`save_results_after_failure` has already set `failed_year` and `last_completed_year`; otherwise
+(e.g. in `before_solve`, the agent method check, or saving results after the last year) they
+stay null. Does nothing if there is no `run_info.yaml`, i.e. writing it is what failed. Errors
+while writing are logged and do not replace the original error.
+"""
+function record_run_failure(output_dir::AbstractString, exceptions)
+    try
+        isempty(read_run_info(output_dir)) && return
+        update_run_info(
+            output_dir;
+            status = "failed",
+            finished_at = utc_timestamp(),
+            error = truncated_error_message(exceptions),
+        )
+    catch
+        @error "Could not update $(RUN_INFO_FILENAME)." exception = current_exceptions()
+    end
+    return
 end

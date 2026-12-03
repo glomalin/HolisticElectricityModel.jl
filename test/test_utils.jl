@@ -90,3 +90,14 @@ end
 
 end
  
+@testset "save_param checks the number of column labels" begin
+    vals = HEM.KeyedArray(reshape(1.0:4.0, 2, 2); index_y=[:y1, :y2], index_z=[:z1, :z2])
+    mktempdir() do dir
+        filepath = joinpath(dir, "vals.csv")
+        df = HEM.save_param(vals, [:Year, :Zone], :Value, filepath)
+        @test names(df) == ["Year", "Zone", "Value"]
+        @test nrow(df) == 4
+        err = @test_throws ArgumentError HEM.save_param(vals, [:Year], :Value, filepath)
+        @test occursin("vals.csv", sprint(showerror, err.value))
+    end
+end

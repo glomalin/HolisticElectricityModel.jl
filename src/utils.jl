@@ -238,6 +238,14 @@ function save_param(
     value_name::Symbol,
     filepath::AbstractString,
 )
+    if length(set_names) != ndims(vals)
+        throw(ArgumentError(
+            "Cannot save $(filepath): $(length(set_names)) column labels " *
+            "$(set_names) given for an array with $(ndims(vals)) dimensions " *
+            "$(AxisKeys.dimnames(vals))",
+        ))
+    end
+
     # TODO: Replace this with more efficient code
 
     # make sure we always have the same order
@@ -389,7 +397,6 @@ function save_dimension(
     dim::Dimension,
     filename::AbstractString)
     data = String.(dim.elements)
-    println(data)
     writedlm(
         filename, 
         reshape(data, (1, length(data))), 

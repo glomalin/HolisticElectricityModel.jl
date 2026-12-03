@@ -107,6 +107,9 @@ using Lazy: @forward
 using TableTransforms
 using DocStringExtensions
 import YAML
+import Dates
+import LibGit2
+import SHA
 import AxisKeys
 import AxisKeys: KeyedArray
 import CSV
@@ -134,6 +137,7 @@ using DocStringExtensions
 include("solvers.jl")
 include("types.jl")
 include("utils.jl")
+include("run_info.jl")
 
 include("agents/common.jl")
 include("agents/regulator.jl")
