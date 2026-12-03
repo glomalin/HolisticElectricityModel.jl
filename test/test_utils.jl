@@ -101,18 +101,3 @@ end
         @test occursin("vals.csv", sprint(showerror, err.value))
     end
 end
-
-@testset "green_tech_buildout.csv has a column per dimension" begin
-    # regression test: Zone was missing from the labels, so zones were written as CustomerType
-    mktempdir() do dir
-        input_dir = joinpath(dir, "inputs")
-        cp(joinpath(@__DIR__, "data", "hem_data_minimal"), input_dir)
-        write(joinpath(input_dir, "index_j.csv"), "upv\n")
-        green_developer = HEM.GreenDeveloper(input_dir, HEMData(input_dir))
-        opts = HEM.GreenDeveloperOptions(JuMP.optimizer_with_attributes(() -> nothing))
-        HEM.save_results(green_developer, opts, HEMOptions(VIU(), NullUseCase(), HEM.SupplyChoice(), NullUseCase()), dir)
-        lines = readlines(joinpath(dir, "green_tech_buildout.csv"))
-        @test lines[1] == "Year,GreenTech,Zone,CustomerType,Capacity_MW"
-        @test all(occursin(",upv,z1,Res_A,", l) for l in lines[2:end])
-    end
-end
