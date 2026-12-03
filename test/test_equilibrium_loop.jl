@@ -99,21 +99,22 @@ end
     # cannot save, which must not hide the original error
     recorder = DummyAgent(id="recorder")
     failing = DummyAgent(id="failing", fail_year=2022, fail_save=true)
-    saved_years = run_failed = nothing
+    saved_years = run_info = nothing
     err = @test_logs(
         (:error, r"Run failed while solving the window starting in 2022"),
         (:error, r"Could not save results for .*DummyAgent"),
         match_mode = :any,
         solve_with_dummies(recorder, failing; check_output=dir -> begin
             saved_years = read(joinpath(dir, "recorder_years.txt"), String)
-            run_failed = read(joinpath(dir, HEM.RUN_FAILED_FILENAME), String)
+            run_info = HEM.read_run_info(dir)
         end),
     )
     @test err isa ErrorException && err.msg == "failing failed to solve 2022"
     # the recorder's results are saved, including the partial year
     @test saved_years == "2021,2022"
-    @test occursin("complete through the window starting in 2021", run_failed)
-    @test occursin("failing failed to solve 2022", run_failed)
+    @test run_info["status"] == "failed"
+    @test run_info["failed_year"] == 2022 && run_info["last_completed_year"] == 2021
+    @test occursin("failing failed to solve 2022", run_info["error"])
 end
 
 @testset "max_iter" begin

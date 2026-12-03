@@ -218,7 +218,7 @@ function run_hem(
             last_completed_year = last_completed_year,
         )
     catch
-        record_failure_if_running(output_dir, current_exceptions())
+        record_run_failure(output_dir, current_exceptions())
         rethrow()
     finally
         close(logger)
@@ -228,21 +228,22 @@ function run_hem(
 end
 
 """
-Mark the run in `output_dir` as failed in `run_info.yaml` if it is still `running`, i.e. the
-error happened outside the year loop, where `save_results_after_failure` records failures
-(e.g. in `before_solve`, the agent method check, or saving results after the last year). Errors while
-writing are logged and do not replace the original error.
+Record in `run_info.yaml` that the run in `output_dir` failed: set `status: failed`,
+`finished_at` and `error`, keeping the other fields. If the error happened in the year loop,
+`save_results_after_failure` has already set `failed_year` and `last_completed_year`; otherwise
+(e.g. in `before_solve`, the agent method check, or saving results after the last year) they
+stay null. Does nothing if there is no `run_info.yaml`, i.e. writing it is what failed. Errors
+while writing are logged and do not replace the original error.
 """
-function record_failure_if_running(output_dir::AbstractString, exceptions)
+function record_run_failure(output_dir::AbstractString, exceptions)
     try
-        if get(read_run_info(output_dir), "status", nothing) == "running"
-            update_run_info(
-                output_dir;
-                status = "failed",
-                finished_at = utc_timestamp(),
-                error = truncated_error_message(exceptions),
-            )
-        end
+        isempty(read_run_info(output_dir)) && return
+        update_run_info(
+            output_dir;
+            status = "failed",
+            finished_at = utc_timestamp(),
+            error = truncated_error_message(exceptions),
+        )
     catch
         @error "Could not update $(RUN_INFO_FILENAME)." exception = current_exceptions()
     end

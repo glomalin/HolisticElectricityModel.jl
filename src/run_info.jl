@@ -36,7 +36,7 @@ file_sha1(path::AbstractString) = isfile(path) ? bytes2hex(open(SHA.sha1, path))
 
 """
 Truncated error message for the first exception in `exceptions` (from
-`current_exceptions()`), for `RUN_FAILED.txt` and `run_info.yaml`.
+`current_exceptions()`), for `run_info.yaml`.
 """
 function truncated_error_message(exceptions; max_length = 2000)
     msg = sprint(showerror, first(exceptions).exception)
