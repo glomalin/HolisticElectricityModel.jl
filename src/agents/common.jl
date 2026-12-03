@@ -35,10 +35,14 @@ struct HEMOptions{
 end
 
 function get_file_prefix(options::HEMOptions)
-    return join([# "$(typeof(options.der_use_case))", 
-            # "$(typeof(options.supply_choice_use_case))",
-            "$(typeof(options.der_aggregation_use_case))",
-            "$(typeof(options.market_structure))"], "_")
+    parts = ["$(typeof(options.market_structure))"]
+    if !(options.der_aggregation_use_case isa NullUseCase)
+        push!(parts, "$(typeof(options.der_aggregation_use_case))")
+    end
+    if !(options.supply_choice_use_case isa NullUseCase)
+        push!(parts, "$(typeof(options.supply_choice_use_case))")
+    end
+    return join(parts, "_")
 end
 
 
@@ -471,6 +475,86 @@ function save_results(
 end
 
 """
+Check that every agent in `store` has a `solve_agent_problem!` method for its options and
+`hem_opts`, using the argument types `solve_equilibrium_problem!` will call it with. Throws
+one error listing every agent/option combination without a method.
+"""
+function check_agent_methods(
+    hem_opts::HEMOptions,
+    model_data::HEMData,
+    store::AgentStore,
+    window_length::Integer,
+    jump_model,
+    export_file_path::AbstractString,
+)
+    missing_methods = String[]
+    for (agent, options) in iter_agents_and_options(store)
+        argtypes = Tuple{
+            typeof(agent), typeof(options), typeof(model_data), typeof(hem_opts), typeof(store),
+            Int, typeof(window_length), typeof(jump_model), typeof(export_file_path), Bool, Bool,
+        }
+        if !hasmethod(solve_agent_problem!, argtypes)
+            push!(missing_methods, "$(nameof(typeof(agent))) with $(options) under $(hem_opts)")
+        end
+    end
+    if !isempty(missing_methods)
+        error("Unsupported combination of options: no solve_agent_problem! method for\n  " *
+              join(missing_methods, "\n  "))
+    end
+    return
+end
+
+const RUN_FAILED_FILENAME = "RUN_FAILED.txt"
+
+"""
+Called when `solve_equilibrium_problem!` fails partway through a run: log the failure, save
+each agent's results as they stand, and write `$(RUN_FAILED_FILENAME)` to `export_file_path`
+saying which years are complete. Errors while saving are logged and do not replace the
+original error, which the caller rethrows.
+
+Results for years up to `last_completed_year` are complete. Results for `failed_year` are
+whatever the agents held when the error occurred, and later years hold initial values.
+"""
+function save_results_after_failure(
+    store::AgentStore,
+    hem_opts::HEMOptions,
+    export_file_path::AbstractString,
+    exceptions,
+    failed_year,
+    last_completed_year,
+)
+    completed = isnothing(last_completed_year) ? "No simulation year was completed." :
+        "Results are complete through the window starting in $(last_completed_year)."
+    @error "Run failed while solving the window starting in $(failed_year). $(completed) " *
+        "Saving results as they stand." exception = exceptions
+
+    for (agent, options) in iter_agents_and_options(store)
+        try
+            save_results(agent, options, hem_opts, export_file_path)
+        catch
+            @error "Could not save results for $(typeof(agent)) after the run failed." exception =
+                current_exceptions()
+        end
+    end
+
+    msg = sprint(showerror, first(exceptions).exception)
+    length(msg) > 2000 && (msg = first(msg, 2000) * " [...]")
+    try
+        open(joinpath(export_file_path, RUN_FAILED_FILENAME), "w") do io
+            println(io, "Run failed while solving the window starting in $(failed_year).")
+            println(io, completed)
+            println(io, "Results for $(failed_year) are partial (saved mid-solve); later years hold initial values.")
+            println(io)
+            println(io, "Error:")
+            println(io, msg)
+        end
+    catch
+        @error "Could not write $(RUN_FAILED_FILENAME)." exception = current_exceptions()
+    end
+    return
+end
+
+"""
 Main function to run the HEM model.
 It loops over the simulation years and calls the `solve_agent_problem!` method and the 
 `save_results` method for each agent.
@@ -481,9 +565,24 @@ Arguments:
 - `hem_opts::HEMOptions`: Options for the model.
 - `agents_and_opts::Vector{AgentAndOptions}`: Vector of agents and their options.
 - `export_file_path::AbstractString`: Path to export the results.
-- `max_iter::Int64`: Maximum number of iterations to solve the problem. Set in `run_hem`.
+- `max_iter::Int64`: Maximum number of iterations per window. With 1, each window is solved
+  once without checking convergence (single-pass mode). With more than 1, the run fails if a
+  window has not converged (maximum difference < `model_data.epsilon`) after `max_iter`
+  iterations. Set in `run_hem`.
 - `window_length::Int64`: Length of the window for the simulation. Set in `run_hem`.
 - `jump_model::Any`: Jump model to use for the simulation. Iniitialized in `run_hem`.
+- `end_year::Union{Int, Nothing}`: If set, stop before solving any window that starts after
+  this year. Only the window loop is truncated, so results for years <= `end_year` are
+  computed the same way as in a full run; later years keep their initialized values.
+  Defaults to `nothing` (run all years).
+
+Before solving, checks that every agent has a `solve_agent_problem!` method for the given
+options (see `check_agent_methods`), so an unsupported combination of options fails
+immediately instead of partway through the first year.
+
+If solving fails partway through the run, each agent's results are saved as they stand and
+`RUN_FAILED.txt` in `export_file_path` records which years are complete (see
+`save_results_after_failure`); the error is then rethrown.
 """
 function solve_equilibrium_problem!(
     hem_opts::HEMOptions,
@@ -492,63 +591,90 @@ function solve_equilibrium_problem!(
     export_file_path::AbstractString,
     max_iter::Int64,
     window_length::Int64,
-    jump_model::Any
+    jump_model::Any,
+    end_year::Union{Int, Nothing} = nothing,
 )
     store = AgentStore(agents_and_opts)
+    check_agent_methods(hem_opts, model_data, store, window_length, jump_model, export_file_path)
     TimerOutputs.reset_timer!(HEM_TIMER)
 
-    TimerOutputs.@timeit HEM_TIMER "solve_equilibrium_problem!" begin
-        for w in 1:(length(model_data.index_y_fix)-window_length+1) # loop over windows
-            model_data.index_y.elements =
-                model_data.index_y_fix.elements[w:(w+window_length-1)]
-            i = 0
-            diff_iter = []
-            for i in 1:max_iter
-                diff_vec = []
-
-                for (agent, options) in iter_agents_and_options(store)
-                    TimerOutputs.@timeit HEM_TIMER "solve_agent_problem!" begin
-                        @info "$(typeof(agent)), iteration $i"
-                        diff_one = solve_agent_problem!(
-                            agent,
-                            options,
-                            model_data,
-                            hem_opts,
-                            store,
-                            w,
-                            window_length,
-                            jump_model,
-                            export_file_path,
-                            true,
-                            false,
-                        )
-                    end
-                    @assert !isnothing(diff_one) "Nothing returned by solve_agent_problem!($(typeof(agent))): $(diff_one)"
-                    @assert !(diff_one isa Tuple) "Tuple returned by solve_agent_problem!($(typeof(agent))): $(diff_one)"
-                    @info "$(diff_one)"
-
-                    if diff_one isa HolisticElectricityModel.ParamArray
-                        push!(diff_vec, maximum(diff_one.values))
-                    else
-                        push!(diff_vec, diff_one)
-                    end
-                end
-                diff = maximum(diff_vec)
-                @info "Iteration $i value: $diff"
-                push!(diff_iter, diff)
-                @info "Iteration $i value vector: $diff_iter"
-
-                if diff < model_data.epsilon
+    current_year = nothing         # start year of the window being solved
+    last_completed_year = nothing  # start year of the last window solved without error
+    try
+        TimerOutputs.@timeit HEM_TIMER "solve_equilibrium_problem!" begin
+            for w in 1:(length(model_data.index_y_fix)-window_length+1) # loop over windows
+                window_start_year = Int(model_data.year(model_data.index_y_fix.elements[w]))
+                if !isnothing(end_year) && window_start_year > end_year
+                    @warn "Truncating run: skipping windows starting in $(window_start_year) and later (end_year = $end_year). Results for later years are initial values only."
                     break
                 end
+                current_year = window_start_year
+                model_data.index_y.elements =
+                    model_data.index_y_fix.elements[w:(w+window_length-1)]
+                i = 0
+                converged = false
+                diff_iter = []
+                for outer i in 1:max_iter
+                    diff_vec = []
+
+                    for (agent, options) in iter_agents_and_options(store)
+                        TimerOutputs.@timeit HEM_TIMER "solve_agent_problem!" begin
+                            @info "$(typeof(agent)), iteration $i"
+                            diff_one = solve_agent_problem!(
+                                agent,
+                                options,
+                                model_data,
+                                hem_opts,
+                                store,
+                                w,
+                                window_length,
+                                jump_model,
+                                export_file_path,
+                                true,
+                                false,
+                            )
+                        end
+                        @assert !isnothing(diff_one) "Nothing returned by solve_agent_problem!($(typeof(agent))): $(diff_one)"
+                        @assert !(diff_one isa Tuple) "Tuple returned by solve_agent_problem!($(typeof(agent))): $(diff_one)"
+                        @info "$(diff_one)"
+
+                        if diff_one isa HolisticElectricityModel.ParamArray
+                            push!(diff_vec, maximum(diff_one.values))
+                        else
+                            push!(diff_vec, diff_one)
+                        end
+                    end
+                    diff = maximum(diff_vec)
+                    @info "Iteration $i value: $diff"
+                    push!(diff_iter, diff)
+                    @info "Iteration $i value vector: $diff_iter"
+
+                    if diff < model_data.epsilon
+                        converged = true
+                        break
+                    end
+                end
+
+                if converged
+                    @info "Converged in $i iteration(s)."
+                elseif max_iter == 1
+                    # single-pass (simulation) mode: each year is solved once, without
+                    # iterating to convergence
+                    @info "Single pass (max_iter = 1), convergence not checked. Value: $(last(diff_iter))"
+                else
+                    error("Did not converge in $max_iter iterations: last value $(last(diff_iter)) >= epsilon $(model_data.epsilon)")
+                end
+
+                update_cumulative!(model_data, agents_and_opts)
+                last_completed_year = window_start_year
             end
 
-            i >= max_iter && error("Reached max iterations $max_iter with no solution")
-            @info "Problem solved!"
-
-            update_cumulative!(model_data, agents_and_opts)
         end
-
+    catch
+        save_results_after_failure(
+            store, hem_opts, export_file_path, current_exceptions(), current_year, last_completed_year,
+        )
+        rethrow()
     end
 
     for (agent, options) in iter_agents_and_options(store)
