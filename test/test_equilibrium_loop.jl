@@ -137,7 +137,7 @@ temporary directory, and return `(err, run_info, data_config_sha1, output_dir)` 
 the error thrown or `nothing` and `run_info` is the parsed run_info.yaml (`nothing` if absent).
 run_hem replaces the global logger, so it is restored afterwards.
 """
-function run_hem_with_dummies(agents...; end_year=nothing)
+function run_hem_with_dummies(agents...; end_year=nothing, before_solve=dir -> nothing)
     RUN_HEM_DUMMY_AGENTS[] = collect(DummyAgent, agents)
     mktempdir() do dir
         input_dir = joinpath(dir, "inputs")
@@ -149,7 +149,7 @@ function run_hem_with_dummies(agents...; end_year=nothing)
         err = try
             output_dir = run_hem(input_dir, HEMOptions(DummyMarket(), NullUseCase(), NullUseCase(), NullUseCase());
                 agent_options=HEM.AgentOptionsStore(Dict{DataType, HEM.AgentOptions}()),
-                jump_model=[], output_dir=joinpath(dir, "Results"), end_year)
+                jump_model=[], output_dir=joinpath(dir, "Results"), end_year, before_solve)
             nothing
         catch e
             e
@@ -163,10 +163,18 @@ function run_hem_with_dummies(agents...; end_year=nothing)
     end
 end
 
+const RUN_INFO_KEYS = Set([
+    "status", "started_at", "finished_at", "last_completed_year", "failed_year", "error",
+    "output_schema_version", "hem_version", "git_commit", "git_dirty", "julia_version",
+    "hostname", "slurm_job_id", "input_dir", "data_config_sha1", "delta_t", "year_start",
+    "end_year", "output_dir", "file_prefix",
+])
+
 @testset "run_info.yaml" begin
     # success: provenance, then status complete
     err, info, sha, output_dir = run_hem_with_dummies(DummyAgent())
     @test isnothing(err)
+    @test Set(keys(info)) == RUN_INFO_KEYS
     @test info["status"] == "complete"
     @test info["output_schema_version"] == HEM.OUTPUT_SCHEMA_VERSION
     @test info["hem_version"] == string(pkgversion(HolisticElectricityModel))
@@ -184,19 +192,21 @@ end
     @test occursin(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", info["started_at"])
     @test occursin(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", info["finished_at"])
     @test info["last_completed_year"] == 2023
-    @test !haskey(info, "error")
+    @test info["failed_year"] === nothing && info["error"] === nothing
 
     # end_year truncation: last_completed_year is the start year of the last window solved
     err, info, _, output_dir = run_hem_with_dummies(DummyAgent(); end_year=2022)
     @test isnothing(err)
     @test endswith(output_dir, "Results_thru2022")
     @test info["status"] == "complete"
+    @test Set(keys(info)) == RUN_INFO_KEYS
     @test info["end_year"] == 2022
     @test info["last_completed_year"] == 2022
 
     # failure in the year loop
     err, info, _, _ = run_hem_with_dummies(DummyAgent(fail_year=2022))
     @test err isa ErrorException
+    @test Set(keys(info)) == RUN_INFO_KEYS
     @test info["status"] == "failed"
     @test info["failed_year"] == 2022
     @test info["last_completed_year"] == 2021
@@ -208,6 +218,16 @@ end
     @test err isa ErrorException
     @test info["status"] == "failed"
     @test occursin("dummy cannot save", info["error"])
+    @test Set(keys(info)) == RUN_INFO_KEYS
+    @test info["failed_year"] === nothing && info["finished_at"] !== nothing
+
+    # failure in before_solve is recorded too
+    err, info, _, _ = run_hem_with_dummies(DummyAgent(); before_solve=dir -> error("before_solve failed"))
+    @test err isa ErrorException
+    @test Set(keys(info)) == RUN_INFO_KEYS
+    @test info["status"] == "failed"
+    @test occursin("before_solve failed", info["error"])
+    @test info["failed_year"] === nothing && info["last_completed_year"] === nothing
 
     # a directory that is not a git repository gives no commit, without an error
     @test mktempdir(HEM.git_status) == (nothing, nothing)

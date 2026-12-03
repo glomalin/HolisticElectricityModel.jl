@@ -144,11 +144,12 @@ Solve the problem with the given inputs.
   before solving starts, e.g. to save the run configuration there so it is kept even if the
   run fails. Defaults to doing nothing.
 
-After `before_solve`, writes `run_info.yaml` to the output directory with `status: running`,
-the start time and the run's provenance (see `run_provenance`; `end_year` is recorded as
-resolved, so `null` if all years are solved). When the run ends, the file is updated with
-`status: complete` and `last_completed_year` (the start year of the last window solved), or
-`status: failed` and the error (see `save_results_after_failure`).
+Before calling `before_solve`, writes `run_info.yaml` to the output directory with
+`status: running`, the start time and the run's provenance (see `run_provenance`; `end_year`
+is recorded as resolved, so `null` if all years are solved). When the run ends, the file is
+updated with `status: complete` and `last_completed_year` (the start year of the last window
+solved), or `status: failed` and the error (see `save_results_after_failure`); a failure in
+`before_solve` or elsewhere outside the year loop leaves `failed_year` null.
 """
 function run_hem(
     input_dir::AbstractString,
@@ -195,11 +196,11 @@ function run_hem(
 
     try
         @info "Output directory: $(output_dir)"
-        before_solve(output_dir)
         write_run_info(
             output_dir,
             run_provenance(; input_dir, output_dir, file_prefix, delta_t, year_start, end_year),
         )
+        before_solve(output_dir)
         last_completed_year = solve_equilibrium_problem!(
             options,
             model_data,
@@ -229,7 +230,7 @@ end
 """
 Mark the run in `output_dir` as failed in `run_info.yaml` if it is still `running`, i.e. the
 error happened outside the year loop, where `save_results_after_failure` records failures
-(e.g. in the agent method check, or saving results after the last year). Errors while
+(e.g. in `before_solve`, the agent method check, or saving results after the last year). Errors while
 writing are logged and do not replace the original error.
 """
 function record_failure_if_running(output_dir::AbstractString, exceptions)

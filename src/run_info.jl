@@ -77,10 +77,19 @@ end
 
 """
 Write `run_info.yaml` to `output_dir` with `status: running`, the start time and
-`provenance` (see `run_provenance`), replacing any existing file.
+`provenance` (see `run_provenance`), replacing any existing file. The fields set when the run
+ends (`finished_at`, `last_completed_year`, `failed_year`, `error`) are written as null, so
+every run_info.yaml has the same keys.
 """
 function write_run_info(output_dir::AbstractString, provenance::AbstractDict)
-    info = OrderedDict{String, Any}("status" => "running", "started_at" => utc_timestamp())
+    info = OrderedDict{String, Any}(
+        "status" => "running",
+        "started_at" => utc_timestamp(),
+        "finished_at" => nothing,
+        "last_completed_year" => nothing,
+        "failed_year" => nothing,
+        "error" => nothing,
+    )
     merge!(info, provenance)
     YAML.write_file(joinpath(output_dir, RUN_INFO_FILENAME), info)
     return info
