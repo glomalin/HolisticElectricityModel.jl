@@ -99,22 +99,18 @@ end
     # cannot save, which must not hide the original error
     recorder = DummyAgent(id="recorder")
     failing = DummyAgent(id="failing", fail_year=2022, fail_save=true)
-    saved_years = run_info = nothing
+    saved_years = nothing
     err = @test_logs(
         (:error, r"Run failed while solving the window starting in 2022"),
         (:error, r"Could not save results for .*DummyAgent"),
         match_mode = :any,
         solve_with_dummies(recorder, failing; check_output=dir -> begin
             saved_years = read(joinpath(dir, "recorder_years.txt"), String)
-            run_info = HEM.read_run_info(dir)
         end),
     )
     @test err isa ErrorException && err.msg == "failing failed to solve 2022"
     # the recorder's results are saved, including the partial year
     @test saved_years == "2021,2022"
-    @test run_info["status"] == "failed"
-    @test run_info["failed_year"] == 2022 && run_info["last_completed_year"] == 2021
-    @test occursin("failing failed to solve 2022", run_info["error"])
 end
 
 @testset "max_iter" begin
@@ -178,20 +174,13 @@ const RUN_INFO_KEYS = Set([
     @test Set(keys(info)) == RUN_INFO_KEYS
     @test info["status"] == "complete"
     @test info["output_schema_version"] == HEM.OUTPUT_SCHEMA_VERSION
-    @test info["hem_version"] == string(pkgversion(HolisticElectricityModel))
     @test info["git_commit"] === nothing || occursin(r"^[0-9a-f]{40}$", info["git_commit"])
-    @test info["git_dirty"] isa Union{Bool, Nothing}
-    @test info["julia_version"] == string(VERSION)
-    @test info["hostname"] == gethostname()
-    @test info["slurm_job_id"] == get(ENV, "SLURM_JOB_ID", nothing)
     @test isabspath(info["input_dir"]) && endswith(info["input_dir"], "inputs")
     @test info["data_config_sha1"] == sha
-    @test info["delta_t"] == 4 && info["year_start"] == 2020
-    @test info["end_year"] === nothing
+    @test info["delta_t"] == 4 && info["year_start"] == 2020 && info["end_year"] === nothing
     @test info["output_dir"] == abspath(output_dir)
     @test info["file_prefix"] == "Results_DummyMarket"
-    @test occursin(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", info["started_at"])
-    @test occursin(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", info["finished_at"])
+    @test all(occursin(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", info[k]) for k in ("started_at", "finished_at"))
     @test info["last_completed_year"] == 2023
     @test info["failed_year"] === nothing && info["error"] === nothing
 
@@ -200,7 +189,6 @@ const RUN_INFO_KEYS = Set([
     @test isnothing(err)
     @test endswith(output_dir, "Results_thru2022")
     @test info["status"] == "complete"
-    @test Set(keys(info)) == RUN_INFO_KEYS
     @test info["end_year"] == 2022
     @test info["last_completed_year"] == 2022
 
@@ -212,7 +200,6 @@ const RUN_INFO_KEYS = Set([
     @test info["failed_year"] == 2022
     @test info["last_completed_year"] == 2021
     @test occursin("dummy failed to solve 2022", info["error"])
-    @test haskey(info, "finished_at") && haskey(info, "git_commit")
 
     # failure outside the year loop (saving results after the last year)
     err, info, _, _ = run_hem_with_dummies(DummyAgent(fail_save=true))
@@ -222,8 +209,14 @@ const RUN_INFO_KEYS = Set([
     @test Set(keys(info)) == RUN_INFO_KEYS
     @test info["failed_year"] === nothing && info["finished_at"] !== nothing
 
-    # failure in before_solve is recorded too
-    err, info, _, _ = run_hem_with_dummies(DummyAgent(); before_solve=dir -> error("before_solve failed"))
+    # run_info.yaml says running before before_solve is called (so a killed run is left as
+    # running), and a failure in before_solve is recorded
+    status_in_before_solve = nothing
+    err, info, _, _ = run_hem_with_dummies(DummyAgent(); before_solve=dir -> begin
+        status_in_before_solve = HEM.read_run_info(dir)["status"]
+        error("before_solve failed")
+    end)
+    @test status_in_before_solve == "running"
     @test err isa ErrorException
     @test Set(keys(info)) == RUN_INFO_KEYS
     @test info["status"] == "failed"

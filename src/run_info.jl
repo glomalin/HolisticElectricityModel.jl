@@ -14,7 +14,7 @@ const RUN_INFO_FILENAME = "run_info.yaml"
 utc_timestamp() = Dates.format(Dates.now(Dates.UTC), Dates.dateformat"yyyy-mm-ddTHH:MM:SS") * "Z"
 
 """
-Return `(commit, dirty)` for the git checkout at `dir`, or `(nothing, nothing)` if `dir` is
+Return `(commit, isdirty)` for the git checkout at `dir`, or `(nothing, nothing)` if `dir` is
 not the root of a git repository (e.g. a package installed with `Pkg.add`) or it cannot be
 read.
 """
