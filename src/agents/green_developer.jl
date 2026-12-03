@@ -348,7 +348,7 @@ function save_results(
     # Primal Variables
     save_param(
         green_developer.green_tech_buildout_my.values,
-        [:Year, :GreenTech, :CustomerType],
+        [:Year, :GreenTech, :Zone, :CustomerType],
         :Capacity_MW,
         joinpath(export_file_path, "green_tech_buildout.csv"),
     )
