@@ -5,6 +5,7 @@
 using Test
 using Logging
 using HolisticElectricityModel
+import YAML
 const HEM = HolisticElectricityModel
 
 const MINIMAL_DATA_DIR = joinpath(@__DIR__, "data", "hem_data_minimal")
@@ -121,4 +122,93 @@ end
     # more than one iteration: a year that does not converge fails the run
     err = @test_logs (:error, r"Run failed") match_mode = :any solve_with_dummies(DummyAgent(diff=1.0); max_iter=2)
     @test err isa ErrorException && occursin("Did not converge in 2 iterations", err.msg)
+end
+
+# run_hem with dummy agents, via a market structure that only these tests use
+struct DummyMarket <: HEM.MarketStructure end
+const RUN_HEM_DUMMY_AGENTS = Ref{Vector{DummyAgent}}(DummyAgent[])
+HEM.create_agents_and_opts(input_dir::AbstractString, model_data::HEMData,
+        agent_options::HEM.AgentOptionsStore, ::HEMOptions{DummyMarket}) =
+    HEM.AgentAndOptions[HEM.AgentAndOptions(a, HEM.NullAgentOptions()) for a in RUN_HEM_DUMMY_AGENTS[]]
+
+"""
+Run `run_hem` with `agents` on a copy of the minimal data (with a data_config.yaml added) in a
+temporary directory, and return `(err, run_info, data_config_sha1, output_dir)` where `err` is
+the error thrown or `nothing` and `run_info` is the parsed run_info.yaml (`nothing` if absent).
+run_hem replaces the global logger, so it is restored afterwards.
+"""
+function run_hem_with_dummies(agents...; end_year=nothing)
+    RUN_HEM_DUMMY_AGENTS[] = collect(DummyAgent, agents)
+    mktempdir() do dir
+        input_dir = joinpath(dir, "inputs")
+        cp(MINIMAL_DATA_DIR, input_dir)
+        write(joinpath(input_dir, "data_config.yaml"), "dummy: config\n")
+        sha = bytes2hex(open(HEM.SHA.sha1, joinpath(input_dir, "data_config.yaml")))
+        old_logger = global_logger()
+        output_dir = nothing
+        err = try
+            output_dir = run_hem(input_dir, HEMOptions(DummyMarket(), NullUseCase(), NullUseCase(), NullUseCase());
+                agent_options=HEM.AgentOptionsStore(Dict{DataType, HEM.AgentOptions}()),
+                jump_model=[], output_dir=joinpath(dir, "Results"), end_year)
+            nothing
+        catch e
+            e
+        finally
+            global_logger(old_logger)
+        end
+        output_dir = something(output_dir, HEM.end_year_output_dir(joinpath(dir, "Results"), end_year))
+        path = joinpath(output_dir, HEM.RUN_INFO_FILENAME)
+        info = isfile(path) ? YAML.load_file(path) : nothing
+        (err, info, sha, output_dir)
+    end
+end
+
+@testset "run_info.yaml" begin
+    # success: provenance, then status complete
+    err, info, sha, output_dir = run_hem_with_dummies(DummyAgent())
+    @test isnothing(err)
+    @test info["status"] == "complete"
+    @test info["output_schema_version"] == HEM.OUTPUT_SCHEMA_VERSION
+    @test info["hem_version"] == string(pkgversion(HolisticElectricityModel))
+    @test info["git_commit"] === nothing || occursin(r"^[0-9a-f]{40}$", info["git_commit"])
+    @test info["git_dirty"] isa Union{Bool, Nothing}
+    @test info["julia_version"] == string(VERSION)
+    @test info["hostname"] == gethostname()
+    @test info["slurm_job_id"] == get(ENV, "SLURM_JOB_ID", nothing)
+    @test isabspath(info["input_dir"]) && endswith(info["input_dir"], "inputs")
+    @test info["data_config_sha1"] == sha
+    @test info["delta_t"] == 4 && info["year_start"] == 2020
+    @test info["end_year"] === nothing
+    @test info["output_dir"] == abspath(output_dir)
+    @test info["file_prefix"] == "Results_DummyMarket"
+    @test occursin(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", info["started_at"])
+    @test occursin(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", info["finished_at"])
+    @test info["last_completed_year"] == 2023
+    @test !haskey(info, "error")
+
+    # end_year truncation: last_completed_year is the start year of the last window solved
+    err, info, _, output_dir = run_hem_with_dummies(DummyAgent(); end_year=2022)
+    @test isnothing(err)
+    @test endswith(output_dir, "Results_thru2022")
+    @test info["status"] == "complete"
+    @test info["end_year"] == 2022
+    @test info["last_completed_year"] == 2022
+
+    # failure in the year loop
+    err, info, _, _ = run_hem_with_dummies(DummyAgent(fail_year=2022))
+    @test err isa ErrorException
+    @test info["status"] == "failed"
+    @test info["failed_year"] == 2022
+    @test info["last_completed_year"] == 2021
+    @test occursin("dummy failed to solve 2022", info["error"])
+    @test haskey(info, "finished_at") && haskey(info, "git_commit")
+
+    # failure outside the year loop (saving results after the last year)
+    err, info, _, _ = run_hem_with_dummies(DummyAgent(fail_save=true))
+    @test err isa ErrorException
+    @test info["status"] == "failed"
+    @test occursin("dummy cannot save", info["error"])
+
+    # a directory that is not a git repository gives no commit, without an error
+    @test mktempdir(HEM.git_status) == (nothing, nothing)
 end

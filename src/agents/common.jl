@@ -508,9 +508,10 @@ const RUN_FAILED_FILENAME = "RUN_FAILED.txt"
 
 """
 Called when `solve_equilibrium_problem!` fails partway through a run: log the failure, save
-each agent's results as they stand, and write `$(RUN_FAILED_FILENAME)` to `export_file_path`
-saying which years are complete. Errors while saving are logged and do not replace the
-original error, which the caller rethrows.
+each agent's results as they stand, write `$(RUN_FAILED_FILENAME)` to `export_file_path`
+saying which years are complete, and record the failure in `$(RUN_INFO_FILENAME)` (status,
+`failed_year`, `last_completed_year`, `error`). Errors while saving are logged and do not
+replace the original error, which the caller rethrows.
 
 Results for years up to `last_completed_year` are complete. Results for `failed_year` are
 whatever the agents held when the error occurred, and later years hold initial values.
@@ -537,8 +538,7 @@ function save_results_after_failure(
         end
     end
 
-    msg = sprint(showerror, first(exceptions).exception)
-    length(msg) > 2000 && (msg = first(msg, 2000) * " [...]")
+    msg = truncated_error_message(exceptions)
     try
         open(joinpath(export_file_path, RUN_FAILED_FILENAME), "w") do io
             println(io, "Run failed while solving the window starting in $(failed_year).")
@@ -550,6 +550,18 @@ function save_results_after_failure(
         end
     catch
         @error "Could not write $(RUN_FAILED_FILENAME)." exception = current_exceptions()
+    end
+    try
+        update_run_info(
+            export_file_path;
+            status = "failed",
+            finished_at = utc_timestamp(),
+            failed_year = failed_year,
+            last_completed_year = last_completed_year,
+            error = msg,
+        )
+    catch
+        @error "Could not update $(RUN_INFO_FILENAME)." exception = current_exceptions()
     end
     return
 end
@@ -583,6 +595,9 @@ immediately instead of partway through the first year.
 If solving fails partway through the run, each agent's results are saved as they stand and
 `RUN_FAILED.txt` in `export_file_path` records which years are complete (see
 `save_results_after_failure`); the error is then rethrown.
+
+Returns the start year of the last window solved (`nothing` if no window was solved). With
+`end_year` set, this is the start year of the last window solved before truncation.
 """
 function solve_equilibrium_problem!(
     hem_opts::HEMOptions,
@@ -682,6 +697,7 @@ function solve_equilibrium_problem!(
     end
 
     @info "\n$(HEM_TIMER)\n"
+    return last_completed_year
 end
 
 function update_cumulative!(
