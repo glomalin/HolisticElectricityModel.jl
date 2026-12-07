@@ -13,12 +13,12 @@ that provides a computational framework for analyzing electricity systems in the
 
 ## Installation
 
-### NREL HPC Instructions
+### NLR HPC Instructions
 (*Skip this step if Julia is already installed on the HPC*)
 - Go to https://julialang.org/downloads and copy the link to the latest supported Julia Linux image (currently Julia 1.10.0).
-- ssh to NREL HPC (currently Kestrel) and download the image.
+- ssh to NLR HPC (currently Kestrel) and download the image.
 ```bash
-$ ssh kestrel.hpc.nrel.gov
+$ ssh kestrel.hpc.nlr.gov
 $ wget https://julialang-s3.julialang.org/bin/linux/x64/1.8/julia-1.10.0-linux-x86_64.tar.gz
 $ tar -xzf julia-1.10.0-linux-x86_64.tar.gz
 ```
@@ -44,10 +44,10 @@ pkg> instantiate
 pkg> build Gurobi
 ```
 
-### NREL Laptop Instructions
+### NLR Laptop Instructions
 
 - Go to https://julialang.org/downloads/ and install Julia based on the OS.
-- [Install the Xpress solver](https://github.nrel.gov/MSOC/fico-xpress)
+- [Install the Xpress solver](https://github.nlr.gov/MSOC/fico-xpress)
 - Update the .bashrc file similar to the HPC (depending on the OS).
 - Load julia and set up the packages.
 ```bash
