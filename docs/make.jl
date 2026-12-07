@@ -49,7 +49,7 @@ makedocs(
 )
 
 deploydocs(
-    repo = "https://github.com/nrel-hem/HolisticElectricityModel.jl/",
+    repo = "https://github.com/glomalin/HolisticElectricityModel.jl/",
     target = "build",
     branch = "gh-pages",
     devbranch = "main",

@@ -39,7 +39,7 @@ In limited cases, mappings between two or three indices must also be provided. M
 
  - **index\_k\_new.csv**: Bulk generation technologies available for new investment, e.g., `coaloldscr`, `gas-ct`, `nuclear`, `wind-ofs` etc.
 
- - **index_rps.csv**: [Renewable Potfolio Standard (RPS)](https://www.nrel.gov/state-local-tribal/basics-portfolio-standards.html) qualified technologies, e.g., `biopower`, `wind-ofs` etc.
+ - **index_rps.csv**: [Renewable Potfolio Standard (RPS)](https://www.nlr.gov/state-local-tribal/basics-portfolio-standards.html) qualified technologies, e.g., `biopower`, `wind-ofs` etc.
 
  - **index\_stor\_existing.csv**: Existing bulk storage technologies, e.g., `battery_1`, `battery_2` etc.
 
