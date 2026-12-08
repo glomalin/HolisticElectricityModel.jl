@@ -66,6 +66,7 @@ export LagrangeDecomposition, MIQP, MPPDCMER, MPPDCMERTransStorage # ipp algorit
 
 # HEM Functions
 export run_hem
+export HEMConfig, load_config, save_config
 export solve_equilibrium_problem!
 export solve_agent_problem!
 export save_results
@@ -100,6 +101,7 @@ using DataFrames
 using DataStructures
 using Logging
 using JuMP
+using Configurations
 using XLSX
 using DelimitedFiles
 using Statistics
@@ -152,5 +154,6 @@ include("agents/local_distribution_rate_maker.jl")
 include("agents/local_distribution_customer.jl")
 include("agents/distribution_utility.jl")
 include("run_hem.jl")
+include("config.jl")
 
 end # module

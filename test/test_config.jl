@@ -2,77 +2,136 @@ using Test
 using YAML
 using JuMP
 using HolisticElectricityModel
-
-
-include(joinpath("..", "script", "config.jl"))
-include(joinpath("..", "script", "config_data.jl"))
-include(joinpath("..", "script", "parse_options.jl"))
+const HEM = HolisticElectricityModel
+const to_dict = HEM.Configurations.to_dict
 
 TEST_DIR = dirname(@__FILE__)
+REPO_DIR = dirname(TEST_DIR)
 
-@testset "test_save_config" begin
-
-    config = YAML.load_file(joinpath(TEST_DIR, "data", "test_input_config.yaml"))
-
-    input_dir, year_start, delta_t = parse(config, "DataSelection", validators, "input_path", "year_start", "delta_t")
-    solver, solver_threads = parse(config, "SimulationParameters", validators)
-    market_structure, der_use_case, supply_choice_use_case,
-    der_aggregation_use_case = parse(config, "HEMOptions", validators)
-
-    hem_opts = HEMOptions(
-    market_structure,
-    der_use_case,
-    supply_choice_use_case,
-    der_aggregation_use_case
-    )
-    agent_options = get_agent_options(config, hem_opts, solver)
-
-    output_file = joinpath(TEST_DIR, tempdir())
-    save_config(
-        solver,
-        input_dir,
-        hem_opts,
-        agent_options,
-        output_file
-    )
-    @test isfile(joinpath(output_file, "config.yaml"))
-    config = YAML.load_file(joinpath(output_file, "config.yaml"))
-    @test Set(keys(config)) == Set(["HEMOptions", "Regulator", "IPPGroup", "CustomerGroup", "DERAggregator", "DataSelection", "RunOptions", "SimulationParameters"])
-    @test Set(keys(config["HEMOptions"])) == Set(["market_structure", "der_use_case", "supply_choice_use_case", "der_aggregation_use_case"])
-    @test Set(keys(config["Regulator"])) == Set(["rate_design", "net_metering_policy", "tou_suffix", "planning_reserve_margin", "allowed_return_on_investment"])
-    @test Set(keys(config["IPPGroup"])) == Set(["ipp_algorithm"])
-    @test Set(keys(config["CustomerGroup"])) == Set(["pv_adoption_type"])
-    @test Set(keys(config["DERAggregator"])) == Set(["incentive_curve", "frac_viu_cost_savings_as_revenue"])
-    @test Set(keys(config["DataSelection"])) == Set(["input_path"])
-    @test Set(keys(config["RunOptions"])) == Set(["output_dir"])
-    @test Set(keys(config["SimulationParameters"])) == Set(["solver"])
+"The test config as a dictionary, with input_path made absolute so tests don't depend on the working directory."
+function test_config_dict()
+    dict = YAML.load_file(joinpath(TEST_DIR, "data", "test_input_config.yaml"); dicttype = Dict{String, Any})
+    dict["DataSelection"]["input_path"] = joinpath(REPO_DIR, dict["DataSelection"]["input_path"])
+    return dict
 end
 
-@testset "test_parse" begin
-    
-    config = YAML.load_file(joinpath(TEST_DIR, "data", "test_input_config.yaml"))
+@testset "load_config" begin
+    config = load_config(test_config_dict())
+    @test config isa HEMConfig
+    @test config.HEMOptions.market_structure == "WM"
+    @test config.Regulator.rate_design == "TOU"
+    @test config.DataSelection.delta_t == 4
+    @test config.DERAggregator.frac_viu_cost_savings_as_revenue == 0.1
 
-    # parse only specific fields
-    input_dir, year_start, delta_t = parse(config, "DataSelection", validators, "input_path", "year_start", "delta_t")
-    @test input_dir == "test/"
-    @test year_start == 2020
-    @test delta_t == 4
+    # loading from a file gives the same configuration
+    path = joinpath(mktempdir(), "config.yaml")
+    YAML.write_file(path, test_config_dict())
+    @test to_dict(load_config(path)) == to_dict(config)
 
-    # parse all fields
-    config["DataSelection"]["stage_1_results_path"] = joinpath(TEST_DIR, "data")
-    input_dir, year_start, delta_t, stage_1_results_dir = parse(config, "DataSelection", validators)
-    @test input_dir == "test/"
-    @test year_start == 2020
-    @test delta_t == 4
-    @test stage_1_results_dir == joinpath(TEST_DIR, "data")
-
-    # throw error if required field missing
-    config_invalid = deepcopy(config)
-    delete!(config_invalid["DataSelection"], "input_path")
-    @test_throws ErrorException parse(config_invalid, "DataSelection", validators)
-
-    # no error if requested field is not missing
-    stage_1_results_dir, = parse(config_invalid, "DataSelection", validators, "stage_1_results_path")
-    @test stage_1_results_dir == joinpath(TEST_DIR, "data")
+    # settings left out take their defaults, and optional sections may be left out
+    dict = test_config_dict()
+    delete!(dict["Regulator"], "planning_reserve_margin")
+    delete!(dict, "DERAggregator")
+    delete!(dict, "RunOptions")
+    config = load_config(dict)
+    @test config.Regulator.planning_reserve_margin == 0.129
+    @test config.DERAggregator.incentive_curve == 1
+    @test isnothing(config.RunOptions.output_dir)
 end
-    
+
+@testset "invalid configs" begin
+    # unknown setting
+    dict = test_config_dict()
+    dict["Regulator"]["planing_reserve_margin"] = 0.1
+    @test_throws HEM.Configurations.InvalidKeyError load_config(dict)
+
+    # missing required setting
+    dict = test_config_dict()
+    delete!(dict["HEMOptions"], "market_structure")
+    @test_throws r"market_structure" load_config(dict)
+
+    # every invalid value is reported together
+    dict = test_config_dict()
+    dict["Regulator"]["planning_reserve_margin"] = 0.9
+    dict["HEMOptions"]["market_structure"] = "Wholesale"
+    dict["DataSelection"]["input_path"] = joinpath(TEST_DIR, "no_such_dir")
+    err = try
+        load_config(dict)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("Regulator.planning_reserve_margin: 0.9 is not 0.0 to 0.5", err.msg)
+    @test occursin("HEMOptions.market_structure: \"Wholesale\" is not one of", err.msg)
+    @test occursin("DataSelection.input_path:", err.msg)
+
+    # sections the market structure needs
+    dict = test_config_dict()
+    delete!(dict, "IPPGroup")
+    @test_throws r"section IPPGroup is required when HEMOptions.market_structure is WM" load_config(dict)
+    dict = test_config_dict()
+    dict["HEMOptions"]["market_structure"] = "LocalDistributionAndDER"
+    @test_throws r"LocalDistributionRateMaker is required.*stage_1_results_path is required"s load_config(dict)
+end
+
+@testset "save_config round trip" begin
+    config = load_config(test_config_dict())
+    output_dir = mktempdir()
+    path = save_config(config, output_dir)
+    saved = YAML.load_file(path; dicttype = Dict{String, Any})
+
+    # every setting is written, including defaults, and output_dir records where results went
+    @test saved["RunOptions"]["output_dir"] == output_dir
+    @test saved["DERAggregator"]["incentive_curve"] == 1
+    @test Set(keys(saved["Regulator"])) == Set(string.(fieldnames(HEM.RegulatorConfig)))
+
+    # loading the saved file gives back the same configuration, apart from output_dir
+    reloaded = to_dict(load_config(saved))
+    original = to_dict(config)
+    reloaded["RunOptions"]["output_dir"] = original["RunOptions"]["output_dir"]
+    @test reloaded == original
+end
+
+@testset "model options from config" begin
+    config = load_config(test_config_dict())
+    hem_opts = HEM.hem_options(config)
+    @test hem_opts == HEMOptions(WM(), DERAdoption(), NullUseCase(), DERAggregation())
+
+    opts = HEM.agent_options(config, hem_opts).data
+    @test Set(keys(opts)) == Set([Regulator, IPPGroup, CustomerGroup, GreenDeveloper, DERAggregator])
+    @test opts[Regulator].rate_design isa TOU
+    @test opts[Regulator].net_metering_policy isa ExcessMarginalCost
+    @test opts[Regulator].tou_suffix == "NE2035"
+    @test opts[IPPGroup].ipp_algorithm isa MPPDCMERTransStorage
+    @test opts[CustomerGroup].pv_adoption_type isa SolarPlusStorageOnly
+    @test opts[DERAggregator].frac_viu_cost_savings_as_revenue == 0.1
+end
+
+@testset "options constructors use the config defaults" begin
+    regulator = RegulatorOptions(FlatRate(), ExcessRetailRate())
+    @test regulator.planning_reserve_margin == HEM.config_default(HEM.RegulatorConfig, :planning_reserve_margin)
+    @test regulator.planning_reserve_margin == 0.129
+    @test regulator.allowed_return_on_investment == 0.112
+    @test regulator.tou_suffix == "NE2025"
+
+    dera = DERAggregatorOptions(JuMP.optimizer_with_attributes(() -> nothing))
+    @test dera.incentive_curve == 1
+    @test dera.frac_viu_cost_savings_as_revenue == 0.1
+end
+
+@testset "config documentation covers every setting" begin
+    reference = HEM.config_reference_markdown()
+    template = read(joinpath(REPO_DIR, "script", "configs", "template.yaml"), String)
+    for section in fieldnames(HEMConfig)
+        T = HEM.section_type(fieldtype(HEMConfig, section))
+        @test occursin("## `$(section)`", reference)
+        @test occursin(Regex("^#?\\s*$(section):", "m"), template) || @warn "template.yaml lacks section $(section)"
+        for field in fieldnames(T)
+            @test occursin("| `$(field)` |", reference)
+            # the template shows every setting, possibly commented out
+            @test occursin(Regex("^\\s*#?\\s*$(field)\\s*:", "m"), template) ||
+                  @warn "template.yaml lacks $(section).$(field)"
+        end
+    end
+end

@@ -14,9 +14,11 @@ function LocalDistributionRateMakerOptions(
     stage_1_results_dir::String,
     rate_design::RateDesign, 
     net_metering_policy::NetMeteringPolicy;
-    tou_suffix::AbstractString = "NE2025",
-    planning_reserve_margin::AbstractFloat = 0.12, 
-    allowed_return_on_investment::AbstractFloat = 0.112
+    # defaults are defined in RegulatorConfig (src/config.jl)
+    tou_suffix::AbstractString = config_default(RegulatorConfig, :tou_suffix),
+    planning_reserve_margin::AbstractFloat = config_default(RegulatorConfig, :planning_reserve_margin),
+    allowed_return_on_investment::AbstractFloat =
+        config_default(RegulatorConfig, :allowed_return_on_investment),
 )
     return LocalDistributionRateMakerOptions(stage_1_results_dir, rate_design, net_metering_policy, tou_suffix, planning_reserve_margin, allowed_return_on_investment)
 end

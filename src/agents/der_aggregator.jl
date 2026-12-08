@@ -12,8 +12,10 @@ Construct DERAggregatorOptions with an MOI.OptimizerWithAttributes instance.
 """
 function DERAggregatorOptions(
     attributes::MOI.OptimizerWithAttributes; 
-    incentive_curve::Int = 1, 
-    frac_viu_cost_savings_as_revenue::AbstractFloat = 0.1
+    # defaults are defined in DERAggregatorConfig (src/config.jl)
+    incentive_curve::Int = config_default(DERAggregatorConfig, :incentive_curve),
+    frac_viu_cost_savings_as_revenue::AbstractFloat =
+        config_default(DERAggregatorConfig, :frac_viu_cost_savings_as_revenue),
 )
     @assert (incentive_curve >= 1) && (incentive_curve <= 5) "dera_stor_incenctive_function_{x} is available for 1 <= x <= 5, was passed $(incentive_curve)"
     @assert (frac_viu_cost_savings_as_revenue > 0.0) && (frac_viu_cost_savings_as_revenue <= 1.0) "Expected fraction > 0 and <= 1, got $(frac_viu_cost_savings_as_revenue)"

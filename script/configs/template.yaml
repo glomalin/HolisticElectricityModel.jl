@@ -1,3 +1,7 @@
+# HEM run configuration template. Every setting is listed, with commented-out lines for
+# optional ones. The "Configuration reference" page of the documentation lists each setting's
+# type, default and allowed values; it is generated from src/config.jl.
+#
 # ------------------------------------------------------------------------------
 # Data Selection
 # ------------------------------------------------------------------------------
@@ -90,6 +94,17 @@ CustomerGroup:
 DERAggregator:
   # CHOOSE AN INTEGER 1:5
   incentive_curve: 1
-  # CHOOSE A FRACTION [0,1]
-  frac_viu_cost_savings_as_revenue: 0.5
+  # CHOOSE A FRACTION [0,1]; defaults to 0.1
+  frac_viu_cost_savings_as_revenue: 0.1
   
+
+# ------------------------------------------------------------------------------
+# Local distribution rate maker options (market_structure: "LocalDistributionAndDER" only;
+# also set DataSelection.stage_1_results_path). Same settings as Regulator.
+# ------------------------------------------------------------------------------
+# LocalDistributionRateMaker:
+#   rate_design: "FlatRate" # "TOU"
+#   net_metering_policy: "ExcessRetailRate" # "ExcessMarginalCost", "ExcessZero"
+#   tou_suffix: "NE2025" # "NE2035"
+#   planning_reserve_margin: 0.129
+#   allowed_return_on_investment: 0.112
