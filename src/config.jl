@@ -60,8 +60,9 @@ config_checks(::Type{SimulationParametersConfig}) =
 A complete run configuration, as read from a YAML config file. Each field is a section of the
 file. Load one with [`load_config`](@ref) and run it with [`run_hem(::HEMConfig)`](@ref).
 
-Which agent sections are required depends on `HEMOptions.market_structure`; see
-[`required_sections`](@ref HolisticElectricityModel.required_sections).
+Which agent sections are used depends on `HEMOptions.market_structure`; see
+[`used_sections`](@ref HolisticElectricityModel.used_sections). [`load_config`](@ref) fills in
+used sections that were left out (when every setting has a default) and drops unused ones.
 """
 @option struct HEMConfig
     DataSelection::DataSelectionConfig
@@ -71,7 +72,7 @@ Which agent sections are required depends on `HEMOptions.market_structure`; see
     Regulator::Maybe{RegulatorConfig} = nothing
     IPPGroup::Maybe{IPPGroupConfig} = nothing
     CustomerGroup::Maybe{CustomerGroupConfig} = nothing
-    DERAggregator::DERAggregatorConfig = DERAggregatorConfig()
+    DERAggregator::Maybe{DERAggregatorConfig} = nothing
     LocalDistributionRateMaker::Maybe{RegulatorConfig} = nothing
 end
 
@@ -82,7 +83,8 @@ end
 Read the YAML config file at `path` and return the validated [`HEMConfig`](@ref).
 
 Unknown settings, missing required settings, and values outside the allowed values are errors.
-All invalid values are reported together.
+All invalid values are reported together. Agent sections the market structure uses but the file
+leaves out get their defaults. Agent sections it doesn't use are dropped, with an `@info` message.
 """
 function load_config(path::AbstractString)
     return load_config(YAML.load_file(path; dicttype = Dict{String, Any}))
@@ -95,7 +97,44 @@ function load_config(dict::AbstractDict{String})
     config = from_dict(HEMConfig, dict)
     validate_config(config)
     warn_unused_settings(config)
-    return config
+    return with_used_sections(config)
+end
+
+"Optional (agent) sections of `HEMConfig`."
+agent_sections() = filter(f -> config_default(HEMConfig, f) === nothing, fieldnames(HEMConfig))
+
+"Agent sections of `HEMConfig` that the given market structure uses."
+function used_sections(market_structure::AbstractString)
+    market_structure == "VIU" && return (:Regulator, :CustomerGroup, :DERAggregator)
+    market_structure == "WM" && return (:Regulator, :IPPGroup, :CustomerGroup, :DERAggregator)
+    market_structure == "LocalDistributionAndDER" && return (:LocalDistributionRateMaker,)
+    return ()
+end
+
+"Sections the market structure uses that have a setting without a default, so must be given."
+function required_sections(market_structure::AbstractString)
+    return filter(used_sections(market_structure)) do section
+        T = section_type(fieldtype(HEMConfig, section))
+        any(f -> config_default(T, f) === Configurations.no_default, fieldnames(T))
+    end
+end
+
+"`config` with every used agent section present (with defaults if left out) and unused ones removed."
+function with_used_sections(config::HEMConfig)
+    market_structure = config.HEMOptions.market_structure
+    sections = Dict{Symbol, Any}(f => getfield(config, f) for f in fieldnames(HEMConfig))
+    for section in agent_sections()
+        if section in used_sections(market_structure)
+            if isnothing(sections[section])
+                sections[section] = section_type(fieldtype(HEMConfig, section))()
+            end
+        elseif !isnothing(sections[section])
+            @info "Ignoring config section $(section): it is not used when " *
+                  "HEMOptions.market_structure is $(market_structure)"
+            sections[section] = nothing
+        end
+    end
+    return HEMConfig(; sections...)
 end
 
 """
@@ -148,17 +187,11 @@ function validate_config(config::HEMConfig)
     return
 end
 
-"Sections of `HEMConfig` that are optional in general but required by the given market structure."
-function required_sections(market_structure::AbstractString)
-    market_structure == "VIU" && return (:Regulator, :CustomerGroup)
-    market_structure == "WM" && return (:Regulator, :IPPGroup, :CustomerGroup)
-    market_structure == "LocalDistributionAndDER" && return (:LocalDistributionRateMaker,)
-    return ()
-end
-
 """
 Write `config` to `config.yaml` in `output_dir`, with every setting including defaults, so the
-file records exactly what the run used. `RunOptions.output_dir` is set to `output_dir`.
+file records exactly what the run used. Sections that are `nothing` (for a config from
+[`load_config`](@ref), the agent sections the market structure doesn't use) are left out.
+`RunOptions.output_dir` is set to `output_dir`.
 """
 function save_config(config::HEMConfig, output_dir::AbstractString)
     run_options = RunOptionsConfig(; output_dir = output_dir, end_year = config.RunOptions.end_year)
@@ -231,6 +264,7 @@ fails. Other keyword arguments are passed to [`run_hem`](@ref).
 Returns the output directory.
 """
 function run_hem(config::HEMConfig; jump_model = [], force = true, kwargs...)
+    config = with_used_sections(config)  # a no-op for a config from load_config
     solver = config_solver(config)
     set_solver_threads!(config.SimulationParameters.solver_threads)
     @info "Running on environment $(splitpath(Base.active_project())[end-1]) with solver $(solver)"
@@ -310,10 +344,15 @@ function config_reference_markdown()
     println(io)
     println(io, type_docstring(HEMConfig))
     println(io)
-    println(io, "Sections required by each market structure:")
+    println(io, "Agent sections used by each market structure (optional ones, whose settings all ")
+    println(io, "have defaults, in parentheses). Sections a market structure doesn't use are ignored.")
     println(io)
     for market_structure in sort!(collect(keys(MARKET_STRUCTURE_MAP)))
-        sections = join(("`$(s)`" for s in required_sections(market_structure)), ", ")
+        required = required_sections(market_structure)
+        sections = join(
+            (s in required ? "`$(s)`" : "(`$(s)`)" for s in used_sections(market_structure)),
+            ", ",
+        )
         println(io, "- `$(market_structure)`: $(sections)")
     end
     for section in fieldnames(HEMConfig)
@@ -329,7 +368,7 @@ function config_reference_markdown()
         println(io, type_docstring(T))
         println(io)
         if isnothing(section_default)
-            println(io, "Required for some market structures (see above).")
+            println(io, "Used by some market structures (see above).")
             println(io)
         elseif section_default !== Configurations.no_default
             println(io, "This section is optional; every setting has a default.")

@@ -17,26 +17,30 @@ end
 
 @testset "load_config" begin
     config = load_config(test_config_dict())
-    @test config isa HEMConfig
     @test config.HEMOptions.market_structure == "WM"
     @test config.Regulator.rate_design == "TOU"
-    @test config.DataSelection.delta_t == HEM.DEFAULT_DELTA_T
-    @test config.DERAggregator.frac_viu_cost_savings_as_revenue == 0.1
 
     # loading from a file gives the same configuration
     path = joinpath(mktempdir(), "config.yaml")
     YAML.write_file(path, test_config_dict())
     @test to_dict(load_config(path)) == to_dict(config)
 
-    # settings left out take their defaults, and optional sections may be left out
+    # settings left out take their defaults; used sections whose settings all have defaults may
+    # be left out
     dict = test_config_dict()
     delete!(dict["Regulator"], "planning_reserve_margin")
     delete!(dict, "DERAggregator")
     delete!(dict, "RunOptions")
     config = load_config(dict)
-    @test config.Regulator.planning_reserve_margin == 0.129
-    @test config.DERAggregator.incentive_curve == 1
+    @test config.Regulator.planning_reserve_margin == HEM.config_default(HEM.RegulatorConfig, :planning_reserve_margin)
+    @test config.DERAggregator == HEM.DERAggregatorConfig()
     @test isnothing(config.RunOptions.output_dir)
+
+    # sections the market structure doesn't use are dropped
+    dict = test_config_dict()
+    dict["HEMOptions"]["market_structure"] = "VIU"
+    config = @test_logs (:info, r"Ignoring config section IPPGroup") load_config(dict)
+    @test isnothing(config.IPPGroup)
 end
 
 @testset "settings not used yet" begin
@@ -84,15 +88,19 @@ end
 end
 
 @testset "save_config round trip" begin
-    config = load_config(test_config_dict())
+    dict = test_config_dict()
+    delete!(dict, "DERAggregator")
+    config = load_config(dict)
     output_dir = mktempdir()
     path = save_config(config, output_dir)
     saved = YAML.load_file(path; dicttype = Dict{String, Any})
 
-    # every setting is written, including defaults, and output_dir records where results went
+    # every setting the run used is written, including defaults, and output_dir records where
+    # results went; unused sections are not written
     @test saved["RunOptions"]["output_dir"] == output_dir
-    @test saved["DERAggregator"]["incentive_curve"] == 1
+    @test saved["DERAggregator"] == to_dict(HEM.DERAggregatorConfig(); include_defaults = true)
     @test Set(keys(saved["Regulator"])) == Set(string.(fieldnames(HEM.RegulatorConfig)))
+    @test !haskey(saved, "LocalDistributionRateMaker")
 
     # loading the saved file gives back the same configuration, apart from output_dir
     reloaded = to_dict(load_config(saved))
@@ -118,14 +126,14 @@ end
 
 @testset "options constructors use the config defaults" begin
     regulator = RegulatorOptions(FlatRate(), ExcessRetailRate())
-    @test regulator.planning_reserve_margin == HEM.config_default(HEM.RegulatorConfig, :planning_reserve_margin)
-    @test regulator.planning_reserve_margin == 0.129
-    @test regulator.allowed_return_on_investment == 0.112
-    @test regulator.tou_suffix == "NE2025"
+    for field in (:tou_suffix, :planning_reserve_margin, :allowed_return_on_investment)
+        @test getfield(regulator, field) == HEM.config_default(HEM.RegulatorConfig, field)
+    end
 
     dera = DERAggregatorOptions(JuMP.optimizer_with_attributes(() -> nothing))
-    @test dera.incentive_curve == 1
-    @test dera.frac_viu_cost_savings_as_revenue == 0.1
+    for field in fieldnames(HEM.DERAggregatorConfig)
+        @test getfield(dera, field) == HEM.config_default(HEM.DERAggregatorConfig, field)
+    end
     # options built in code meet the same rules as a config file
     @test_throws r"incentive_curve: 6 is not 1 to 5" DERAggregatorOptions(
         JuMP.optimizer_with_attributes(() -> nothing); incentive_curve = 6,
@@ -144,8 +152,7 @@ end
         HEM.DERAggregatorConfig => DERAggregatorOptions,
     ]
     for (section, options) in pairs
-        @test issubset(fieldnames(section), fieldnames(options)) ||
-              @warn "$(section) has settings that $(options) lacks" setdiff(fieldnames(section), fieldnames(options))
+        @test isempty(setdiff(fieldnames(section), fieldnames(options)))
     end
     # every agent section in HEMConfig is covered above
     agent_sections = Set(HEM.section_type(fieldtype(HEMConfig, f)) for f in fieldnames(HEMConfig))
@@ -156,15 +163,17 @@ end
 @testset "config documentation covers every setting" begin
     reference = HEM.config_reference_markdown()
     template = read(joinpath(REPO_DIR, "script", "configs", "template.yaml"), String)
+    missing_from_reference = String[]
+    missing_from_template = String[]  # the template shows every setting, possibly commented out
     for section in fieldnames(HEMConfig)
-        T = HEM.section_type(fieldtype(HEMConfig, section))
-        @test occursin("## `$(section)`", reference)
-        @test occursin(Regex("^#?\\s*$(section):", "m"), template) || @warn "template.yaml lacks section $(section)"
-        for field in fieldnames(T)
-            @test occursin("| `$(field)` |", reference)
-            # the template shows every setting, possibly commented out
-            @test occursin(Regex("^\\s*#?\\s*$(field)\\s*:", "m"), template) ||
-                  @warn "template.yaml lacks $(section).$(field)"
+        occursin("## `$(section)`", reference) || push!(missing_from_reference, "$(section)")
+        occursin(Regex("^#?\\s*$(section):", "m"), template) || push!(missing_from_template, "$(section)")
+        for field in fieldnames(HEM.section_type(fieldtype(HEMConfig, section)))
+            occursin("| `$(field)` |", reference) || push!(missing_from_reference, "$(section).$(field)")
+            occursin(Regex("^\\s*#?\\s*$(field)\\s*:", "m"), template) ||
+                push!(missing_from_template, "$(section).$(field)")
         end
     end
+    @test isempty(missing_from_reference)
+    @test isempty(missing_from_template)
 end

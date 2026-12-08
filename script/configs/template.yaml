@@ -1,6 +1,7 @@
 # HEM run configuration template. Every setting is listed, with commented-out lines for
 # optional ones. The "Configuration reference" page of the documentation lists each setting's
-# type, default and allowed values; it is generated from src/config.jl.
+# type, default and allowed values; it is generated from the config section types in src/.
+# Agent sections the chosen HEMOptions.market_structure doesn't use are ignored.
 #
 # ------------------------------------------------------------------------------
 # Data Selection
@@ -72,7 +73,7 @@ Regulator:
   allowed_return_on_investment : 0.112
 
 # ------------------------------------------------------------------------------
-# Independent Power Producer (IPP) options
+# Independent Power Producer (IPP) options (market_structure: "WM" only)
 # ------------------------------------------------------------------------------
 
 IPPGroup:
