@@ -1,4 +1,4 @@
-# Tests of the MPPDC iteration helpers in src/agents/ipp_group.jl: settings validation, the
+# Tests of the MPPDC iteration helpers in src/agents/ipp_group.jl: the settings checks, the
 # remaining-capacity check, IIS summaries, and the end-of-year result check. They use JuMP models
 # without a solver or with MOI's MockOptimizer, except the Gurobi IIS test, which is skipped
 # where Gurobi is not available.
@@ -17,14 +17,14 @@ function model_with_status(status)
     return model
 end
 
-@testset "MPPDCSettings validation" begin
-    @test_throws ArgumentError MPPDCSettings(max_iter = 0)
-    @test_throws ArgumentError MPPDCSettings(preferred_duality_gap = 0.3, acceptable_duality_gap = 0.2)
-    @test_throws ArgumentError MPPDCSettings(max_bound_size = 1.0)
-    @test_throws ArgumentError MPPDCSettings(initial_bound_size = 0.95, max_bound_size = 0.9)
-    @test_throws ArgumentError MPPDCSettings(bound_adjust = 1.0)
-    @test_throws ArgumentError MPPDCSettings(max_build = 0.0)
-    @test MPPDCSettings(max_build = 1000).max_build === 1000.0
+@testset "IPPOptions checks its MPPDC settings" begin
+    # the same checks as the IPPGroup.mppdc config section, including those across settings
+    ipp_options(; settings...) = IPPOptions(MPPDCMERTransStorage(), Dict(); mppdc = MPPDCSettings(; settings...))
+    @test ipp_options(max_build = 1000.0).mppdc.max_build == 1000.0
+    @test_throws r"max_bound_size: 1.0 is not > 0 and < 1" ipp_options(max_bound_size = 1.0)
+    @test_throws r"acceptable_duality_gap \(0.2\) is less than preferred_duality_gap \(0.3\)" ipp_options(
+        preferred_duality_gap = 0.3,
+    )
 end
 
 @testset "remaining_existing_capacity" begin
@@ -47,17 +47,14 @@ end
     @variable(model, y <= 5)
     @constraint(model, c[i = 1:2], x[i] >= 1)
     @constraint(model, d, sum(x) <= 1)
-    summary = HEM.summarize_conflict(model)
-    lines = split(summary, "\n")
-    @test lines[1] == "IIS has 3 constraints and 3 variable bounds:"
-    @test Set(lines[2:end]) == Set([
+    # largest families first, then by name
+    @test HEM.summarize_conflict(model) == join([
+        "IIS has 3 constraints and 3 variable bounds:",
         "  2 × c",
         "  2 × lower bound on x",
         "  1 × d",
         "  1 × upper bound on y",
-    ])
-    # largest families first
-    @test all(startswith.(lines[2:3], "  2 ×"))
+    ], "\n")
 end
 
 @testset "check_mppdc_result" begin

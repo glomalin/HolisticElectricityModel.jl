@@ -9,70 +9,78 @@ struct MPPDCMERTransStorage <: IPPAlgorithm end
 
 abstract type AbstractIPPOptions <: AgentOptions end
 
+# Config section for IPPOptions, and the names accepted for each algorithm
+
+const IPP_ALGORITHM_MAP = Dict(
+    "LagrangeDecomposition" => LagrangeDecomposition(),
+    "MPPDCMERTransStorage" => MPPDCMERTransStorage(),
+    "MPPDCMER" => MPPDCMER(),
+    "MIQP" => MIQP(),
+)
+
 """
 Settings for the MPPDC McCormick-envelope iteration used with `IPPOptions{MPPDCMERTransStorage}`.
-The defaults here are the only place these defaults are defined.
+This struct is both the `IPPGroup.mppdc` config section and the settings the model uses.
 
 Each simulation year, the lower and upper levels are solved up to `max_iter` times. The McCormick
 bounds on each dual variable are the lower-level dual value times `1 ± bound_size`. `bound_size`
 starts at `initial_bound_size`. It is multiplied by `bound_adjust` (tightened) when the duality gap is
 above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, up to
-`max_bound_size`) when the upper level fails to solve. The iteration stops once the gap is at or below
-`preferred_duality_gap`. The year's solution is accepted if the best gap is at or below
-`acceptable_duality_gap`. Otherwise the run stops with an error.
-
-`max_build` is the upper bound on cumulative new capacity (generation and storage, per technology
-and zone) that the IPP being optimized can build over the look-ahead window.
+`max_bound_size`) when the upper level fails to solve.
 """
-Base.@kwdef struct MPPDCSettings <: Options
+@option struct MPPDCSettings <: Options
+    "Maximum number of lower- and upper-level solves per IPP per year."
     max_iter::Int = 10
+    "The iteration stops once the duality gap is at or below this."
     preferred_duality_gap::Float64 = 0.05
+    "The year's result is accepted if the best duality gap is at or below this; otherwise the run stops with an error. Must be at least `preferred_duality_gap`."
     acceptable_duality_gap::Float64 = 0.2
+    "Starting relative half-width of the McCormick bounds on each dual variable. At most `max_bound_size`."
     initial_bound_size::Float64 = 0.3
+    "Factor by which the bound size is tightened (×`bound_adjust`) or loosened (×`1 + bound_adjust`)."
     bound_adjust::Float64 = 0.5
+    "Largest relative half-width the McCormick bounds are loosened to."
     max_bound_size::Float64 = 0.9
+    "Upper bound (MW) on the cumulative new capacity, per technology and zone, that the IPP being optimized can build over the look-ahead window."
     max_build::Float64 = 500.0
-
-    function MPPDCSettings(
-        max_iter,
-        preferred_duality_gap,
-        acceptable_duality_gap,
-        initial_bound_size,
-        bound_adjust,
-        max_bound_size,
-        max_build,
-    )
-        max_iter >= 1 || throw(ArgumentError("max_iter must be at least 1, got $(max_iter)"))
-        preferred_duality_gap > 0 ||
-            throw(ArgumentError("preferred_duality_gap must be positive, got $(preferred_duality_gap)"))
-        acceptable_duality_gap >= preferred_duality_gap || throw(
-            ArgumentError(
-                "acceptable_duality_gap ($(acceptable_duality_gap)) must be at least " *
-                "preferred_duality_gap ($(preferred_duality_gap))",
-            ),
-        )
-        0 < max_bound_size < 1 ||
-            throw(ArgumentError("max_bound_size must be in (0, 1), got $(max_bound_size)"))
-        0 < initial_bound_size <= max_bound_size || throw(
-            ArgumentError(
-                "initial_bound_size must be in (0, max_bound_size = $(max_bound_size)], " *
-                "got $(initial_bound_size)",
-            ),
-        )
-        0 < bound_adjust < 1 ||
-            throw(ArgumentError("bound_adjust must be in (0, 1), got $(bound_adjust)"))
-        max_build > 0 || throw(ArgumentError("max_build must be positive, got $(max_build)"))
-        return new(
-            max_iter,
-            preferred_duality_gap,
-            acceptable_duality_gap,
-            initial_bound_size,
-            bound_adjust,
-            max_bound_size,
-            max_build,
-        )
-    end
 end
+
+config_checks(::Type{MPPDCSettings}) = (
+    max_iter = InRange(1, nothing),
+    preferred_duality_gap = InRange(0, nothing; open_min = true),
+    acceptable_duality_gap = InRange(0, nothing; open_min = true),
+    initial_bound_size = InRange(0, 1; open_min = true, open_max = true),
+    bound_adjust = InRange(0, 1; open_min = true, open_max = true),
+    max_bound_size = InRange(0, 1; open_min = true, open_max = true),
+    max_build = InRange(0, nothing; open_min = true),
+)
+
+function cross_setting_problems(::Type{MPPDCSettings}, s)
+    problems = String[]
+    s.acceptable_duality_gap >= s.preferred_duality_gap || push!(
+        problems,
+        "acceptable_duality_gap ($(s.acceptable_duality_gap)) is less than " *
+        "preferred_duality_gap ($(s.preferred_duality_gap))",
+    )
+    s.initial_bound_size <= s.max_bound_size || push!(
+        problems,
+        "initial_bound_size ($(s.initial_bound_size)) is more than " *
+        "max_bound_size ($(s.max_bound_size))",
+    )
+    return problems
+end
+
+"""
+Independent power producer (IPP) options.
+"""
+@option struct IPPGroupConfig
+    "Algorithm for the IPPs' capacity expansion problem."
+    ipp_algorithm::String
+    "Settings for the MPPDC iteration (`ipp_algorithm: MPPDCMERTransStorage`)."
+    mppdc::MPPDCSettings = MPPDCSettings()
+end
+
+config_checks(::Type{IPPGroupConfig}) = (ipp_algorithm = OneOf(IPP_ALGORITHM_MAP),)
 
 struct IPPOptions{T <: IPPAlgorithm} <: AbstractIPPOptions
     ipp_algorithm::T
@@ -110,6 +118,7 @@ function IPPOptions(
     solvers::Dict;
     mppdc::MPPDCSettings = MPPDCSettings(),
 )
+    check_settings(MPPDCSettings, mppdc)
     hem_solvers = Dict{String, HEMSolver}()
     for (key, val) in solvers
         if val isa MOI.OptimizerWithAttributes
@@ -120,6 +129,14 @@ function IPPOptions(
     end
 
     return IPPOptions(algorithm, hem_solvers, mppdc)
+end
+
+"`IPPOptions` for the `IPPGroup` section of a run config, using `solver` (e.g. `:Gurobi`)."
+function IPPOptions(c::IPPGroupConfig, solver::Symbol)
+    ipp_solvers = Dict()
+    addsolvers_ipp!(ipp_solvers, :Ipopt)
+    addsolvers_ipp!(ipp_solvers, solver)
+    return IPPOptions(IPP_ALGORITHM_MAP[c.ipp_algorithm], ipp_solvers; mppdc = c.mppdc)
 end
 
 abstract type AbstractIPPGroup <: AgentGroup end
