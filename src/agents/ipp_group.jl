@@ -33,11 +33,11 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
     max_iter::Int = 10
     "The iteration stops once the duality gap is at or below this."
     preferred_duality_gap::Float64 = 0.05
-    "The year's result is accepted if the best duality gap is at or below this; otherwise the run stops with an error. Must be at least `preferred_duality_gap`."
+    "The year's result is accepted if the best duality gap is at or below this, with a warning if the gap is above `preferred_duality_gap`; otherwise the run stops with an error. Must be at least `preferred_duality_gap`."
     acceptable_duality_gap::Float64 = 0.2
-    "Starting relative half-width of the McCormick bounds on each dual variable. At most `max_bound_size`."
+    "Starting relative half-width of the McCormick bounds on each dual variable. At most `max_bound_size`. Values of 1 or more put the lower bounds at or below zero."
     initial_bound_size::Float64 = 0.3
-    "Factor by which the bound size is tightened (×`bound_adjust`) or loosened (×`1 + bound_adjust`)."
+    "Factor by which the bound size is tightened (×`bound_adjust`) or loosened (×`1 + bound_adjust`). Below 1, so that tightening tightens."
     bound_adjust::Float64 = 0.5
     "Largest relative half-width the McCormick bounds are loosened to."
     max_bound_size::Float64 = 0.9
@@ -49,9 +49,9 @@ config_checks(::Type{MPPDCSettings}) = (
     max_iter = InRange(1, nothing),
     preferred_duality_gap = InRange(0, nothing; open_min = true),
     acceptable_duality_gap = InRange(0, nothing; open_min = true),
-    initial_bound_size = InRange(0, 1; open_min = true, open_max = true),
+    initial_bound_size = InRange(0, nothing; open_min = true),
     bound_adjust = InRange(0, 1; open_min = true, open_max = true),
-    max_bound_size = InRange(0, 1; open_min = true, open_max = true),
+    max_bound_size = InRange(0, nothing; open_min = true),
     max_build = InRange(0, nothing; open_min = true),
 )
 
@@ -5609,18 +5609,28 @@ function check_mppdc_result(
     if !last_solved
         msg *= " The last upper-level solve terminated as $(status)."
         iis_path = joinpath(export_file_path, "iis_ipp_$(p_star)_$(iteration_year).txt")
-        @error "$(msg) Computing its IIS."
-        try
-            written, summary = write_conflict_report(upper_model, iis_path)
-            @error "IIS of the last upper-level model for the $(label):\n$(summary)"
-            if written
-                msg *= " IIS written to $(iis_path)."
-            end
-        catch e
-            @error "Could not compute the IIS for the $(label)." exception = (e, catch_backtrace())
+        if report_conflict(upper_model, iis_path, "the last upper-level model of the $(label)")
+            msg *= " IIS written to $(iis_path)."
         end
     end
     error(msg)
+end
+
+"""
+Compute the IIS of `model`, which did not solve, write it to `path` and log a summary (see
+[`write_conflict_report`](@ref)). `description` names the model in the log. Errors while
+computing the IIS are logged, not thrown. Returns whether the IIS was written.
+"""
+function report_conflict(model::JuMP.Model, path::AbstractString, description::AbstractString)
+    @warn "Computing the IIS of $(description)."
+    try
+        written, summary = write_conflict_report(model, path)
+        @warn "IIS of $(description)$(written ? ", written to $(path)" : ""):\n$(summary)"
+        return written
+    catch e
+        @warn "Could not compute the IIS of $(description)." exception = (e, catch_backtrace())
+        return false
+    end
 end
 
 function solve_agent_problem_ipp_cap(
@@ -5665,6 +5675,7 @@ function solve_agent_problem_ipp_cap(
     skip_lower = false
     WMDER_IPP = nothing
     upper_level_ever_solved = false
+    lower_level_conflict_reported = false
 
     cust_year = customers.current_year
     dera_year = der_aggregator.current_year
@@ -5718,6 +5729,18 @@ function solve_agent_problem_ipp_cap(
                     @warn "Lower-level problem for $(p_star) in $(iteration_year) terminated as " *
                           "$(termination_status(MPPDCMER_lower)) with both solver settings " *
                           "(primal status $(primal_status(MPPDCMER_lower)))."
+                    # The lower level dispatches fixed capacities with no unserved-energy slack,
+                    # so an IIS here can show a capacity shortfall. Computing an IIS can be slow,
+                    # so only the first failure for this IPP and year is reported.
+                    if !lower_level_conflict_reported &&
+                       termination_status(MPPDCMER_lower) in (INFEASIBLE, INFEASIBLE_OR_UNBOUNDED)
+                        lower_level_conflict_reported = true
+                        report_conflict(
+                            MPPDCMER_lower,
+                            joinpath(export_file_path, "iis_ipp_lower_$(p_star)_$(iteration_year).txt"),
+                            "the lower-level model for IPP $(p_star) in $(iteration_year)",
+                        )
+                    end
                 end
             end
 
