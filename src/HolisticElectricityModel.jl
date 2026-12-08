@@ -141,6 +141,7 @@ include("types.jl")
 include("utils.jl")
 include("run_info.jl")
 
+include("config_checks.jl")
 include("agents/common.jl")
 include("agents/regulator.jl")
 include("agents/utility.jl")

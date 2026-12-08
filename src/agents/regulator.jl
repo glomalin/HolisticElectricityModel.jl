@@ -14,6 +14,43 @@ struct ExcessZero <: NetMeteringPolicy end
 # declare regulator modeling options
 abstract type AbstractRegulatorOptions <: AgentOptions end
 
+# Config section for RegulatorOptions (and LocalDistributionRateMakerOptions), and the names
+# accepted for each choice
+
+const RATE_DESIGN_MAP = Dict("FlatRate" => FlatRate(), "TOU" => TOU())
+
+const NET_METERING_POLICY_MAP = Dict(
+    "ExcessRetailRate" => ExcessRetailRate(),
+    "ExcessMarginalCost" => ExcessMarginalCost(),
+    "ExcessZero" => ExcessZero(),
+)
+
+const TOU_SUFFIXES = ["NE2025", "NE2035"]
+
+"""
+Regulator options. The `LocalDistributionRateMaker` section has the same settings.
+"""
+@option struct RegulatorConfig
+    "Retail rate design."
+    rate_design::String
+    "Compensation for DG exports."
+    net_metering_policy::String
+    "Which TOU rate data to use, when `rate_design` is `TOU`."
+    tou_suffix::String = "NE2025"
+    "Planning reserve margin (fraction)."
+    planning_reserve_margin::Float64 = 0.129
+    "Allowed return on investment (fraction)."
+    allowed_return_on_investment::Float64 = 0.112
+end
+
+config_checks(::Type{RegulatorConfig}) = (
+    rate_design = OneOf(RATE_DESIGN_MAP),
+    net_metering_policy = OneOf(NET_METERING_POLICY_MAP),
+    tou_suffix = OneOf(TOU_SUFFIXES),
+    planning_reserve_margin = InRange(0.0, 0.5),
+    allowed_return_on_investment = InRange(0.0, 0.5),
+)
+
 struct RegulatorOptions{T <: RateDesign, U <: NetMeteringPolicy} <: AbstractRegulatorOptions
     rate_design::T
     net_metering_policy::U
@@ -27,13 +64,24 @@ end
 function RegulatorOptions(
     rate_design::RateDesign, 
     net_metering_policy::NetMeteringPolicy; 
-    # defaults are defined in RegulatorConfig (src/config.jl)
+    # defaults are defined in RegulatorConfig, above
     tou_suffix = config_default(RegulatorConfig, :tou_suffix),
     planning_reserve_margin::AbstractFloat = config_default(RegulatorConfig, :planning_reserve_margin),
     allowed_return_on_investment::AbstractFloat =
         config_default(RegulatorConfig, :allowed_return_on_investment),
 )
     return RegulatorOptions(rate_design, net_metering_policy, tou_suffix, planning_reserve_margin, allowed_return_on_investment)
+end
+
+"`RegulatorOptions` for the `Regulator` section of a run config."
+function RegulatorOptions(c::RegulatorConfig)
+    return RegulatorOptions(
+        RATE_DESIGN_MAP[c.rate_design],
+        NET_METERING_POLICY_MAP[c.net_metering_policy];
+        tou_suffix = c.tou_suffix,
+        planning_reserve_margin = c.planning_reserve_margin,
+        allowed_return_on_investment = c.allowed_return_on_investment,
+    )
 end
 
 function get_file_prefix(options::RegulatorOptions)

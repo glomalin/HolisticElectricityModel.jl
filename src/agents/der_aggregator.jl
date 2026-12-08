@@ -1,5 +1,20 @@
 abstract type AbstractDERAggregator <: Agent end
 
+# Config section for DERAggregatorOptions
+
+"""
+DER aggregator options.
+"""
+@option struct DERAggregatorConfig
+    "Which storage incentive function (`dera_stor_incentive_function_<n>`) to use."
+    incentive_curve::Int = 1
+    "Fraction of the VIU's cost savings paid to the aggregator as revenue."
+    frac_viu_cost_savings_as_revenue::Float64 = 0.1
+end
+
+config_checks(::Type{DERAggregatorConfig}) =
+    (incentive_curve = InRange(1, 5), frac_viu_cost_savings_as_revenue = InRange(0.0, 1.0))
+
 struct DERAggregatorOptions <: AgentOptions
     solvers::HEMSolver
     
@@ -12,15 +27,21 @@ Construct DERAggregatorOptions with an MOI.OptimizerWithAttributes instance.
 """
 function DERAggregatorOptions(
     attributes::MOI.OptimizerWithAttributes; 
-    # defaults are defined in DERAggregatorConfig (src/config.jl)
+    # defaults are defined in DERAggregatorConfig, above
     incentive_curve::Int = config_default(DERAggregatorConfig, :incentive_curve),
     frac_viu_cost_savings_as_revenue::AbstractFloat =
         config_default(DERAggregatorConfig, :frac_viu_cost_savings_as_revenue),
 )
-    @assert (incentive_curve >= 1) && (incentive_curve <= 5) "dera_stor_incenctive_function_{x} is available for 1 <= x <= 5, was passed $(incentive_curve)"
-    @assert (frac_viu_cost_savings_as_revenue > 0.0) && (frac_viu_cost_savings_as_revenue <= 1.0) "Expected fraction > 0 and <= 1, got $(frac_viu_cost_savings_as_revenue)"
+    check_settings(DERAggregatorConfig, (; incentive_curve, frac_viu_cost_savings_as_revenue))
     return DERAggregatorOptions(AnySolver(attributes), incentive_curve, frac_viu_cost_savings_as_revenue)
 end
+
+"`DERAggregatorOptions` for the `DERAggregator` section of a run config, using `solver` (e.g. `:Gurobi`)."
+DERAggregatorOptions(c::DERAggregatorConfig, solver::Symbol) = DERAggregatorOptions(
+    solver_attributes(solver);
+    incentive_curve = c.incentive_curve,
+    frac_viu_cost_savings_as_revenue = c.frac_viu_cost_savings_as_revenue,
+)
 
 function get_file_prefix(options::DERAggregatorOptions)
     return join(["IncentiveCurve$(options.incentive_curve)",

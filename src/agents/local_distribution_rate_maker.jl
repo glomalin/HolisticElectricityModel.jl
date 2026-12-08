@@ -14,13 +14,28 @@ function LocalDistributionRateMakerOptions(
     stage_1_results_dir::String,
     rate_design::RateDesign, 
     net_metering_policy::NetMeteringPolicy;
-    # defaults are defined in RegulatorConfig (src/config.jl)
+    # defaults are defined in RegulatorConfig (src/agents/regulator.jl)
     tou_suffix::AbstractString = config_default(RegulatorConfig, :tou_suffix),
     planning_reserve_margin::AbstractFloat = config_default(RegulatorConfig, :planning_reserve_margin),
     allowed_return_on_investment::AbstractFloat =
         config_default(RegulatorConfig, :allowed_return_on_investment),
 )
     return LocalDistributionRateMakerOptions(stage_1_results_dir, rate_design, net_metering_policy, tou_suffix, planning_reserve_margin, allowed_return_on_investment)
+end
+
+"""
+`LocalDistributionRateMakerOptions` for the `LocalDistributionRateMaker` section of a run config,
+which has the same settings as the `Regulator` section.
+"""
+function LocalDistributionRateMakerOptions(c::RegulatorConfig, stage_1_results_dir::String)
+    return LocalDistributionRateMakerOptions(
+        stage_1_results_dir,
+        RATE_DESIGN_MAP[c.rate_design],
+        NET_METERING_POLICY_MAP[c.net_metering_policy];
+        tou_suffix = c.tou_suffix,
+        planning_reserve_margin = c.planning_reserve_margin,
+        allowed_return_on_investment = c.allowed_return_on_investment,
+    )
 end
 
 

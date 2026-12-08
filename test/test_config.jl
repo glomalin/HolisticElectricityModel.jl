@@ -103,7 +103,7 @@ end
 
 @testset "model options from config" begin
     config = load_config(test_config_dict())
-    hem_opts = HEM.hem_options(config)
+    hem_opts = HEMOptions(config.HEMOptions)
     @test hem_opts == HEMOptions(WM(), DERAdoption(), NullUseCase(), DERAggregation())
 
     opts = HEM.agent_options(config, hem_opts).data
@@ -126,6 +126,31 @@ end
     dera = DERAggregatorOptions(JuMP.optimizer_with_attributes(() -> nothing))
     @test dera.incentive_curve == 1
     @test dera.frac_viu_cost_savings_as_revenue == 0.1
+    # options built in code meet the same rules as a config file
+    @test_throws r"incentive_curve: 6 is not 1 to 5" DERAggregatorOptions(
+        JuMP.optimizer_with_attributes(() -> nothing); incentive_curve = 6,
+    )
+end
+
+@testset "config sections match their options structs" begin
+    # Each agent's config section sits next to its options struct, with the same field names,
+    # so a setting can't be added to one and forgotten in the other.
+    pairs = [
+        HEM.HEMOptionsConfig => HEMOptions,
+        HEM.RegulatorConfig => RegulatorOptions,
+        HEM.RegulatorConfig => HEM.LocalDistributionRateMakerOptions,
+        HEM.IPPGroupConfig => IPPOptions,
+        HEM.CustomerGroupConfig => HEM.CustomerOptions,
+        HEM.DERAggregatorConfig => DERAggregatorOptions,
+    ]
+    for (section, options) in pairs
+        @test issubset(fieldnames(section), fieldnames(options)) ||
+              @warn "$(section) has settings that $(options) lacks" setdiff(fieldnames(section), fieldnames(options))
+    end
+    # every agent section in HEMConfig is covered above
+    agent_sections = Set(HEM.section_type(fieldtype(HEMConfig, f)) for f in fieldnames(HEMConfig))
+    run_sections = Set([HEM.DataSelectionConfig, HEM.RunOptionsConfig, HEM.SimulationParametersConfig])
+    @test setdiff(agent_sections, run_sections) == Set(first.(pairs))
 end
 
 @testset "config documentation covers every setting" begin
