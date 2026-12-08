@@ -33,7 +33,7 @@ YAML = "ddb6d928-2868-570f-bddf-ab3f9cf99eb6"
 [compat]
 AxisKeys = "~0.2"
 CSV = "~0.10"
-Configurations = "0.17"
+Configurations = "0.17.8"
 DataFrames = "1"
 DataStructures = "~0.18"
 Dates = "1"

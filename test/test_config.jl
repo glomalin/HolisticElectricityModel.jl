@@ -168,8 +168,13 @@ end
     for section in fieldnames(HEMConfig)
         occursin("## `$(section)`", reference) || push!(missing_from_reference, "$(section)")
         occursin(Regex("^#?\\s*$(section):", "m"), template) || push!(missing_from_template, "$(section)")
-        for field in fieldnames(HEM.section_type(fieldtype(HEMConfig, section)))
+        T = HEM.section_type(fieldtype(HEMConfig, section))
+        descriptions = HEM.field_docstrings(T)
+        for field in fieldnames(T)
             occursin("| `$(field)` |", reference) || push!(missing_from_reference, "$(section).$(field)")
+            # field docstrings need Configurations.jl 0.17.8 or later
+            isempty(strip(string(get(descriptions, field, "")))) &&
+                push!(missing_from_reference, "description of $(section).$(field)")
             occursin(Regex("^\\s*#?\\s*$(field)\\s*:", "m"), template) ||
                 push!(missing_from_template, "$(section).$(field)")
         end
