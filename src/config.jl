@@ -112,10 +112,10 @@ Input data: where it is and how it is laid out.
 @option struct DataSelectionConfig
     "Path to the model inputs. With HolisticElectricityModelData.jl, the test case folder under `runs/`."
     input_path::String
-    "Base year of the simulation, as set in the input data."
-    year_start::Int = 2020
-    "Number of hours each representative hour stands for."
-    delta_t::Int = 4
+    "Base year of the simulation, as set in the input data. Not used yet: HEM assumes the default. This will be read from the input data instead (issue #50)."
+    year_start::Int = DEFAULT_YEAR_START
+    "Number of hours each representative hour stands for. Not used yet: HEM assumes the default. This will be read from the input data instead (issue #50)."
+    delta_t::Int = DEFAULT_DELTA_T
     "Path to the stage 1 results. Required when `HEMOptions.market_structure` is `LocalDistributionAndDER`."
     stage_1_results_path::Maybe{String} = nothing
 end
@@ -265,7 +265,24 @@ Build and validate a [`HEMConfig`](@ref) from a dictionary with the layout of a 
 function load_config(dict::AbstractDict{String})
     config = from_dict(HEMConfig, dict)
     validate_config(config)
+    warn_unused_settings(config)
     return config
+end
+
+"""
+Warn about settings that are accepted but not used yet, when they are set to something other
+than the value HEM actually uses.
+"""
+function warn_unused_settings(config::HEMConfig)
+    data = config.DataSelection
+    for (field, used) in ((:year_start, DEFAULT_YEAR_START), (:delta_t, DEFAULT_DELTA_T))
+        value = getfield(data, field)
+        if value != used
+            @warn "DataSelection.$(field) is set to $(value), but it is not used yet: HEM " *
+                  "uses $(used). It will be read from the input data instead (issue #50)."
+        end
+    end
+    return
 end
 
 """
@@ -452,8 +469,6 @@ function run_hem(config::HEMConfig; jump_model = [], force = true, kwargs...)
         force = force,
         jump_model = jump_model,
         output_dir = config.RunOptions.output_dir,
-        year_start = config.DataSelection.year_start,
-        delta_t = config.DataSelection.delta_t,
         end_year = config.RunOptions.end_year,
         before_solve = dir -> save_config(config, dir),
         kwargs...,

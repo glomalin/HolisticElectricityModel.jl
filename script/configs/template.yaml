@@ -10,12 +10,10 @@ DataSelection:
   # Specify the path to the inputs for the model. If using HolisticElectricityModelData.jl, it should point to the test case folder under runs/.
   # If on Windows, enter paths like "C:\\projects\\HolisticElectricityModelData.jl\\runs\\..."
   input_path: "../HolisticElectricityModelData.jl/runs/ba_6_base_2020_future_15_ipps_1/"
-  # The base year for the simulation (as set in the input data). If not specified, it defaults to 2020.
-  # If you are using a data set with a different base year, you can specify it here.
-  year_start: 2020
-  # Number of hours per representative hour. If not specified, it defaults to 4.
-  # This means that each representative hour represents 4 hours of real time.
-  delta_t: 4
+  # NOT USED YET: HEM assumes a base year of 2020 and 4 hours per representative hour.
+  # These describe the input data and will be read from it instead (issue #50).
+  # year_start: 2020
+  # delta_t: 4
   # Path to the stage 1 results directory if running in stage 2
   stage_1_results_path: "../HolisticElectricityModelData.jl/runs/ba_6_base_2020_future_15_ipps_1/Results/"
 

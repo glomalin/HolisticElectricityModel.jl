@@ -20,7 +20,7 @@ end
     @test config isa HEMConfig
     @test config.HEMOptions.market_structure == "WM"
     @test config.Regulator.rate_design == "TOU"
-    @test config.DataSelection.delta_t == 4
+    @test config.DataSelection.delta_t == HEM.DEFAULT_DELTA_T
     @test config.DERAggregator.frac_viu_cost_savings_as_revenue == 0.1
 
     # loading from a file gives the same configuration
@@ -37,6 +37,14 @@ end
     @test config.Regulator.planning_reserve_margin == 0.129
     @test config.DERAggregator.incentive_curve == 1
     @test isnothing(config.RunOptions.output_dir)
+end
+
+@testset "settings not used yet" begin
+    # year_start and delta_t are accepted, but HEM uses its defaults (issue #50)
+    dict = test_config_dict()
+    dict["DataSelection"]["year_start"] = 2025
+    @test_logs (:warn, r"DataSelection.year_start is set to 2025, but it is not used yet") load_config(dict)
+    @test_logs load_config(test_config_dict())
 end
 
 @testset "invalid configs" begin
