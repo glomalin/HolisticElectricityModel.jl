@@ -63,6 +63,7 @@ export DERAdoption, SupplyChoice                                   # types of cu
 export DERAggregation                                              # presence of aggregators
 export StandalonePVOnly, SolarPlusStorageOnly, CompeteDERConfigs   # DER types
 export LagrangeDecomposition, MIQP, MPPDCMER, MPPDCMERTransStorage # ipp algorithms
+export MPPDCSettings                                               # ipp MPPDC iteration settings
 
 # HEM Functions
 export run_hem

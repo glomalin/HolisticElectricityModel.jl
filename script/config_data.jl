@@ -143,6 +143,12 @@ validators = Dict(
         FieldValidatorBasic(
             "ipp_algorithm",
             value -> check_and_return_from_map(value, ipp_algorithm_map)
+        ),
+        # Optional MPPDCSettings overrides. Defaults are defined only in MPPDCSettings.
+        FieldValidatorHasDefault(
+            "mppdc",
+            check_mppdc_settings,
+            nothing
         )
     ],
     "CustomerGroup" => [

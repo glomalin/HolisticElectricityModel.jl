@@ -10,42 +10,69 @@ include(joinpath("..", "script", "parse_options.jl"))
 
 TEST_DIR = dirname(@__FILE__)
 
-@testset "test_save_config" begin
-
-    config = YAML.load_file(joinpath(TEST_DIR, "data", "test_input_config.yaml"))
-
-    input_dir, year_start, delta_t = parse(config, "DataSelection", validators, "input_path", "year_start", "delta_t")
-    solver, solver_threads = parse(config, "SimulationParameters", validators)
-    market_structure, der_use_case, supply_choice_use_case,
-    der_aggregation_use_case = parse(config, "HEMOptions", validators)
-
-    hem_opts = HEMOptions(
-    market_structure,
-    der_use_case,
-    supply_choice_use_case,
-    der_aggregation_use_case
-    )
+"Parse `config` the way script/hem.jl does: input path, solver, HEMOptions and agent options."
+function options_from_config(config)
+    input_dir, = parse(config, "DataSelection", validators, "input_path")
+    solver, = parse(config, "SimulationParameters", validators, "solver")
+    hem_opts = HEMOptions(parse(config, "HEMOptions", validators)...)
     agent_options = get_agent_options(config, hem_opts, solver)
+    return input_dir, solver, hem_opts, agent_options
+end
 
-    output_file = joinpath(TEST_DIR, tempdir())
-    save_config(
-        solver,
-        input_dir,
-        hem_opts,
-        agent_options,
-        output_file
-    )
-    @test isfile(joinpath(output_file, "config.yaml"))
-    config = YAML.load_file(joinpath(output_file, "config.yaml"))
-    @test Set(keys(config)) == Set(["HEMOptions", "Regulator", "IPPGroup", "CustomerGroup", "DERAggregator", "DataSelection", "RunOptions", "SimulationParameters"])
-    @test Set(keys(config["HEMOptions"])) == Set(["market_structure", "der_use_case", "supply_choice_use_case", "der_aggregation_use_case"])
-    @test Set(keys(config["Regulator"])) == Set(["rate_design", "net_metering_policy", "tou_suffix", "planning_reserve_margin", "allowed_return_on_investment"])
-    @test Set(keys(config["IPPGroup"])) == Set(["ipp_algorithm"])
-    @test Set(keys(config["CustomerGroup"])) == Set(["pv_adoption_type"])
-    @test Set(keys(config["DERAggregator"])) == Set(["incentive_curve", "frac_viu_cost_savings_as_revenue"])
-    @test Set(keys(config["DataSelection"])) == Set(["input_path"])
-    @test Set(keys(config["RunOptions"])) == Set(["output_dir"])
-    @test Set(keys(config["SimulationParameters"])) == Set(["solver"])
+"Saved form of each option set, keyed by section name, for comparing option sets."
+function options_as_dicts(hem_opts, agent_options)
+    dicts = Dict{String, Any}("HEMOptions" => _get_dict_from_options(hem_opts))
+    for (agent_type, opts) in agent_options.data
+        dicts[string(agent_type)] = _get_dict_from_options(opts)
+    end
+    return dicts
+end
+
+# The test config's input_path ("test/") is relative to the repository root.
+cd(dirname(TEST_DIR)) do
+
+@testset "test_save_config round trip" begin
+    config = YAML.load_file(joinpath(TEST_DIR, "data", "test_input_config.yaml"))
+    input_dir, solver, hem_opts, agent_options = options_from_config(config)
+
+    output_dir = mktempdir()
+    save_config(solver, input_dir, hem_opts, agent_options, output_dir)
+    @test isfile(joinpath(output_dir, "config.yaml"))
+
+    # parsing the saved config gives back the same options
+    saved = YAML.load_file(joinpath(output_dir, "config.yaml"))
+    saved_input_dir, saved_solver, saved_hem_opts, saved_agent_options = options_from_config(saved)
+    @test saved_input_dir == input_dir
+    @test saved_solver == solver
+    @test options_as_dicts(saved_hem_opts, saved_agent_options) ==
+          options_as_dicts(hem_opts, agent_options)
+
+    # the effective MPPDC settings are recorded, all of them
+    @test Set(keys(saved["IPPGroup"]["mppdc"])) == Set(string.(fieldnames(MPPDCSettings)))
+end
+
+@testset "IPPGroup mppdc settings" begin
+    config = YAML.load_file(joinpath(TEST_DIR, "data", "test_input_config.yaml"))
+    _, _, _, agent_options = options_from_config(config)
+    @test agent_options.data[IPPGroup].mppdc == MPPDCSettings()
+
+    # an override changes that setting only
+    config["IPPGroup"]["mppdc"] = Dict("max_build" => 1000, "max_iter" => "15")
+    _, _, _, agent_options = options_from_config(config)
+    mppdc = agent_options.data[IPPGroup].mppdc
+    defaults = MPPDCSettings()
+    @test mppdc.max_build == 1000.0
+    @test mppdc.max_iter == 15
+    for field in fieldnames(MPPDCSettings)
+        field in (:max_build, :max_iter) && continue
+        @test getfield(mppdc, field) == getfield(defaults, field)
+    end
+
+    # unknown settings and out-of-range values are rejected
+    config["IPPGroup"]["mppdc"] = Dict("max_buld" => 1000)
+    @test_throws r"unknown setting max_buld" options_from_config(config)
+    config["IPPGroup"]["mppdc"] = Dict("max_bound_size" => 1.5)
+    @test_throws ArgumentError options_from_config(config)
 end
 
 @testset "test_parse" begin
@@ -75,4 +102,5 @@ end
     stage_1_results_dir, = parse(config_invalid, "DataSelection", validators, "stage_1_results_path")
     @test stage_1_results_dir == joinpath(TEST_DIR, "data")
 end
-    
+
+end # cd

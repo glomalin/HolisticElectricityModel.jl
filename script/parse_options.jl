@@ -13,12 +13,13 @@ end
 
 function get_ipp_options(config::Dict{Any,Any}, solver::Symbol)
     # Get the optimizer depending on the solver defined the config
-    ipp_algorithm, = parse(config, "IPPGroup", validators)
+    ipp_algorithm, mppdc_kwargs = parse(config, "IPPGroup", validators)
+    mppdc = isnothing(mppdc_kwargs) ? MPPDCSettings() : MPPDCSettings(; mppdc_kwargs...)
 
     ipp_solvers = Dict()
     addsolvers_ipp!(ipp_solvers, :Ipopt)
     addsolvers_ipp!(ipp_solvers, solver)
-    return IPPOptions(ipp_algorithm, ipp_solvers)
+    return IPPOptions(ipp_algorithm, ipp_solvers; mppdc = mppdc)
 end
 
 function get_utility_options(solver::Symbol)

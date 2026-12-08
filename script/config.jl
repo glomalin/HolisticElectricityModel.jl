@@ -163,6 +163,31 @@ function unpack_config_struct(config, config_field, option_dict)
     end
 end
 
+"""
+Validate an `IPPGroup: mppdc:` block: every key must be a field of `MPPDCSettings`, and each
+value is converted to that field's type. Returns keyword arguments for `MPPDCSettings`. Range
+checks are done by the `MPPDCSettings` constructor.
+"""
+function check_mppdc_settings(value)
+    if !(value isa AbstractDict)
+        return false, "expected a mapping of MPPDCSettings fields, got $(value)"
+    end
+    kwargs = Dict{Symbol, Any}()
+    for (key, val) in value
+        field = Symbol(key)
+        if !(field in fieldnames(MPPDCSettings))
+            return false, "unknown setting $(key); valid settings are $(join(fieldnames(MPPDCSettings), ", "))"
+        end
+        T = fieldtype(MPPDCSettings, field)
+        ret, msg_or_value = T <: Integer ? check_integer(val) : check_float(val)
+        if !ret
+            return false, "$(key): $(msg_or_value)"
+        end
+        kwargs[field] = msg_or_value
+    end
+    return true, kwargs
+end
+
 function check_and_return_from_map(value::AbstractString, mapping::Dict)
     check_in_collection(value, keys(mapping))
     return true, mapping[value]
