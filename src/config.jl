@@ -270,18 +270,23 @@ function run_hem(config::HEMConfig; jump_model = [], force = true, kwargs...)
     @info "Running on environment $(splitpath(Base.active_project())[end-1]) with solver $(solver)"
     import_solver_package(solver)
 
-    hem_opts = HEMOptions(config.HEMOptions)
-    return run_hem(
-        config.DataSelection.input_path,
-        hem_opts;
-        agent_options = agent_options(config, hem_opts),
-        force = force,
-        jump_model = jump_model,
-        output_dir = config.RunOptions.output_dir,
-        end_year = config.RunOptions.end_year,
-        before_solve = dir -> save_config(config, dir),
-        kwargs...,
-    )
+    # The solver package was loaded inside this call, so its methods are newer than the call
+    # and can't be called from it ("method too new to be called from this world context").
+    # Run the rest in the latest world, where they can.
+    return Base.invokelatest() do
+        hem_opts = HEMOptions(config.HEMOptions)
+        run_hem(
+            config.DataSelection.input_path,
+            hem_opts;
+            agent_options = agent_options(config, hem_opts),
+            force = force,
+            jump_model = jump_model,
+            output_dir = config.RunOptions.output_dir,
+            end_year = config.RunOptions.end_year,
+            before_solve = dir -> save_config(config, dir),
+            kwargs...,
+        )
+    end
 end
 
 ################################################################################
