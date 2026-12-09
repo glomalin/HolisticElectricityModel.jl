@@ -18,7 +18,7 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
 | 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: `eh/62-refactor-a` | 2a done, integration check pending; 2b next |
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
-| 3. Robustness: make the failing years solve | not started | after #71; diagnosis under way (below) |
+| 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
 
 ### Step 1 (#68): failure path, diagnostics, settings
@@ -47,11 +47,11 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
   - One builder for the dispatch constraints the lower and upper levels share.
   - Split `ipp_cap_upper` into named parts.
 
-**Order after step 2.** #71 and step 3 change results, so they come after the refactor, and one baseline serves it and #71. They are also simpler on the new structure: #71 is a change in one place in the now-short loop; the new bound windows (step 3, items 1 and 3) go in the single table-driven dual-window code from 2a; and unserved energy in the lower level (item 2) goes in the dispatch builder 2b shares between the levels.
+**Order after step 2.** #71 and step 3 change results, so they come after the refactor, and one baseline serves it and #71. They are also simpler on the new structure: #71 is a change in one place in the now-short loop; the new bound windows (step 3, items 1 and 3) go in the single table-driven dual-window code from 2a; and curtailment (item 2) goes in the dispatch builder 2b shares between the levels.
 
 ### Step 3: robustness
 
-Step 1 is what made this diagnosis possible. First results from the four runs on #68's branch, 2026-12-09:
+Step 1 is what made this diagnosis possible. Results from the four runs on #68's branch, finished 2026-12-09:
 
 **Raising `max_build` from 500 to 5000 made both scenarios fail earlier, in 2023.** The upper-level IIS is the same for both: 13 constraints.
 - Six pairs of McCormick envelope constraints. In each pair, the capacity bound cancels and leaves "dual ≤ its upper McCormick bound". So `max_build` itself isn't the cause; raising it changed the earlier years' solutions, and so the 2023 state.
@@ -60,21 +60,29 @@ Step 1 is what made this diagnosis possible. First results from the four runs on
 
 Duals of new-build technologies with no capacity in the lower level are often degenerate, and then come out as 0. The fixed `[0, 100]` window is too tight for this data.
 
-**Scenario-3 with `max_build = 500`: the lower level is infeasible in 2027.** Its IIS is a genuine supply shortfall: no dispatch of the fixed capacities meets load on day 108, hours 12–16, across p129–p134, with storage and transmission limits included. The lower level has no unserved-energy slack, so it can't solve, and the iteration goes on with stale duals.
+**With `max_build = 500`, both scenarios fail on oversupply, not shortfall.** Scenario-1 fails in 2028 and scenario-3 in 2027. All three IISes cover the same hours: day 108, hours 12 and 16. These are the upper levels of both scenarios and scenario-3's lower level, which is also infeasible.
+- The supply-demand balance's right-hand side there is strongly negative in p131 and p134, about −1.8 to −2.6 GW. It is demand plus exports, minus DG output and green-tech subscriptions, so DG output exceeds demand.
+- Nothing can curtail it. The remaining paths are not enough:
+  - generation is already at zero (its lower bounds are in the IIS);
+  - storage is full (energy upper bounds);
+  - exports hit their line limits (flow bounds);
+  - new storage is capped by `max_build`, so `x_stor_C_mce ≤ 500` is in the upper-level IISes.
+- The surplus grows each year (p134: −2.32 GW in 2026, −2.48 in 2027, −2.55 in 2028), consistent with DG adoption.
+- In scenario-1 the lower level, built on the year before, still solves; in scenario-3 it doesn't. In both, the upper level fails in every iteration whatever the McCormick bounds.
 
-The scenario-1 run with `max_build = 500` is still going.
+These runs used #68's branch before the IIS files were written one constraint per line, so the files cut off after 100 constraints. The logged family summaries are complete.
 
 **Found in 2a, to check:** only the first lower-level solve of a year uses the previous year's DER aggregator capacities and BTM storage availability. The upper level, and any later lower-level solve in the same year, use the current year's, so the lower level's inputs change between its first and second solve. The refactor keeps this and documents it, but it may be unintended.
 
 Changes to consider, in order:
 
 1. **Replace `U_if_zero = 100`** with a bound based on the data, e.g. on the largest cost coefficient in the dual-feasibility constraints, or on a value of lost load. Also give the relative windows `[p(1−b), p(1+b)]` an absolute floor, so a small nonzero dual doesn't get a near-zero window.
-2. **Handle a lower level that can't meet load:** add unserved energy at a value of lost load, or report the shortfall and stop.
+2. **Let both levels curtail surplus**, the cause of the `max_build = 500` failures: a curtailment variable in the supply-demand balance, at zero or a small cost. It goes in the dispatch builder 2b shares between the levels, with its dual in the upper level's dual-feasibility constraints. Whether to also add unserved energy at a value of lost load is a separate question; no IIS so far has shown a shortfall.
 3. When the upper level stays infeasible, reset to wide bounds instead of reusing stale ones.
 4. Gurobi `NumericFocus` and scaling settings for the MPPDC solves; coefficients reached about 1e15 in #62.
 5. Only if needed: bound the duals using the lower-level dual problem, e.g. an interior (barrier) solution, or optimization-based bound tightening.
 
-Then rerun the failing scenarios, and decide on `max_build`: per technology and zone from the data, or a slack.
+Then rerun the failing scenarios with `max_build` both at 500 and raised, since items 1 and 2 address different failures.
 
 ## Archive
 
