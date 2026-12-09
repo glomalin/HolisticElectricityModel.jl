@@ -15,6 +15,18 @@ function test_config_dict()
     return dict
 end
 
+"Each config section type, keyed by its name, including nested sections like `IPPGroup.mppdc`."
+function config_sections(T = HEMConfig, prefix = "")
+    sections = Pair{String, Type}[]
+    for field in fieldnames(T)
+        S = HEM.section_type(fieldtype(T, field))
+        HEM.Configurations.is_option(S) || continue
+        push!(sections, "$(prefix)$(field)" => S)
+        append!(sections, config_sections(S, "$(prefix)$(field)."))
+    end
+    return sections
+end
+
 @testset "load_config" begin
     config = load_config(test_config_dict())
     @test config.HEMOptions.market_structure == "WM"
@@ -35,6 +47,13 @@ end
     @test config.Regulator.planning_reserve_margin == HEM.config_default(HEM.RegulatorConfig, :planning_reserve_margin)
     @test config.DERAggregator == HEM.DERAggregatorConfig()
     @test isnothing(config.RunOptions.output_dir)
+
+    # nested sections work the same way
+    dict = test_config_dict()
+    dict["IPPGroup"]["mppdc"] = Dict{String, Any}("max_build" => 1000)
+    mppdc = load_config(dict).IPPGroup.mppdc
+    @test mppdc == MPPDCSettings(max_build = 1000.0)
+    @test load_config(test_config_dict()).IPPGroup.mppdc == MPPDCSettings()
 
     # sections the market structure doesn't use are dropped
     dict = test_config_dict()
@@ -67,6 +86,7 @@ end
     dict["Regulator"]["planning_reserve_margin"] = 0.9
     dict["HEMOptions"]["market_structure"] = "Wholesale"
     dict["DataSelection"]["input_path"] = joinpath(TEST_DIR, "no_such_dir")
+    dict["IPPGroup"]["mppdc"] = Dict{String, Any}("max_iter" => 0, "acceptable_duality_gap" => 0.01)
     err = try
         load_config(dict)
         nothing
@@ -77,6 +97,8 @@ end
     @test occursin("Regulator.planning_reserve_margin: 0.9 is not 0.0 to 0.5", err.msg)
     @test occursin("HEMOptions.market_structure: \"Wholesale\" is not one of", err.msg)
     @test occursin("DataSelection.input_path:", err.msg)
+    @test occursin("IPPGroup.mppdc.max_iter: 0 is not ≥ 1", err.msg)
+    @test occursin("IPPGroup.mppdc.acceptable_duality_gap (0.01) is less than preferred_duality_gap", err.msg)
 
     # sections the market structure needs
     dict = test_config_dict()
@@ -100,6 +122,7 @@ end
     @test saved["RunOptions"]["output_dir"] == output_dir
     @test saved["DERAggregator"] == to_dict(HEM.DERAggregatorConfig(); include_defaults = true)
     @test Set(keys(saved["Regulator"])) == Set(string.(fieldnames(HEM.RegulatorConfig)))
+    @test Set(keys(saved["IPPGroup"]["mppdc"])) == Set(string.(fieldnames(MPPDCSettings)))
     @test !haskey(saved, "LocalDistributionRateMaker")
 
     # loading the saved file gives back the same configuration, apart from output_dir
@@ -120,6 +143,7 @@ end
     @test opts[Regulator].net_metering_policy isa ExcessMarginalCost
     @test opts[Regulator].tou_suffix == "NE2035"
     @test opts[IPPGroup].ipp_algorithm isa MPPDCMERTransStorage
+    @test opts[IPPGroup].mppdc == MPPDCSettings()
     @test opts[CustomerGroup].pv_adoption_type isa SolarPlusStorageOnly
     @test opts[DERAggregator].frac_viu_cost_savings_as_revenue == 0.1
 end
@@ -165,10 +189,10 @@ end
     template = read(joinpath(REPO_DIR, "script", "configs", "template.yaml"), String)
     missing_from_reference = String[]
     missing_from_template = String[]  # the template shows every setting, possibly commented out
-    for section in fieldnames(HEMConfig)
-        occursin("## `$(section)`", reference) || push!(missing_from_reference, "$(section)")
-        occursin(Regex("^#?\\s*$(section):", "m"), template) || push!(missing_from_template, "$(section)")
-        T = HEM.section_type(fieldtype(HEMConfig, section))
+    for (section, T) in config_sections()
+        occursin(Regex("^#+ `$(section)`\$", "m"), reference) || push!(missing_from_reference, section)
+        key = last(split(section, "."))
+        occursin(Regex("^\\s*#?\\s*$(key):", "m"), template) || push!(missing_from_template, section)
         descriptions = HEM.field_docstrings(T)
         for field in fieldnames(T)
             occursin("| `$(field)` |", reference) || push!(missing_from_reference, "$(section).$(field)")

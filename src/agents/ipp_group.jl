@@ -19,11 +19,65 @@ const IPP_ALGORITHM_MAP = Dict(
 )
 
 """
+Settings for the MPPDC McCormick-envelope iteration used with `IPPOptions{MPPDCMERTransStorage}`.
+This struct is both the `IPPGroup.mppdc` config section and the settings the model uses.
+
+Each simulation year, the lower and upper levels are solved up to `max_iter` times. The McCormick
+bounds on each dual variable are the lower-level dual value times `1 ± bound_size`. `bound_size`
+starts at `initial_bound_size`. It is multiplied by `bound_adjust` (tightened) when the duality gap is
+above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, up to
+`max_bound_size`) when the upper level fails to solve.
+"""
+@option struct MPPDCSettings <: Options
+    "Maximum number of lower- and upper-level solves per IPP per year."
+    max_iter::Int = 10
+    "The iteration stops once the duality gap is at or below this."
+    preferred_duality_gap::Float64 = 0.05
+    "The year's result is accepted if the best duality gap is at or below this, with a warning if the gap is above `preferred_duality_gap`; otherwise the run stops with an error. Must be at least `preferred_duality_gap`."
+    acceptable_duality_gap::Float64 = 0.2
+    "Starting relative half-width of the McCormick bounds on each dual variable. At most `max_bound_size`. Values of 1 or more put the lower bounds at or below zero."
+    initial_bound_size::Float64 = 0.3
+    "Factor by which the bound size is tightened (×`bound_adjust`) or loosened (×`1 + bound_adjust`). Below 1, so that tightening tightens."
+    bound_adjust::Float64 = 0.5
+    "Largest relative half-width the McCormick bounds are loosened to."
+    max_bound_size::Float64 = 0.9
+    "Upper bound (MW) on the cumulative new capacity, per technology and zone, that the IPP being optimized can build over the look-ahead window."
+    max_build::Float64 = 500.0
+end
+
+config_checks(::Type{MPPDCSettings}) = (
+    max_iter = InRange(1, nothing),
+    preferred_duality_gap = InRange(0, nothing; open_min = true),
+    acceptable_duality_gap = InRange(0, nothing; open_min = true),
+    initial_bound_size = InRange(0, nothing; open_min = true),
+    bound_adjust = InRange(0, 1; open_min = true, open_max = true),
+    max_bound_size = InRange(0, nothing; open_min = true),
+    max_build = InRange(0, nothing; open_min = true),
+)
+
+function cross_setting_problems(::Type{MPPDCSettings}, s)
+    problems = String[]
+    s.acceptable_duality_gap >= s.preferred_duality_gap || push!(
+        problems,
+        "acceptable_duality_gap ($(s.acceptable_duality_gap)) is less than " *
+        "preferred_duality_gap ($(s.preferred_duality_gap))",
+    )
+    s.initial_bound_size <= s.max_bound_size || push!(
+        problems,
+        "initial_bound_size ($(s.initial_bound_size)) is more than " *
+        "max_bound_size ($(s.max_bound_size))",
+    )
+    return problems
+end
+
+"""
 Independent power producer (IPP) options.
 """
 @option struct IPPGroupConfig
     "Algorithm for the IPPs' capacity expansion problem."
     ipp_algorithm::String
+    "Settings for the MPPDC iteration (`ipp_algorithm: MPPDCMERTransStorage`)."
+    mppdc::MPPDCSettings = MPPDCSettings()
 end
 
 config_checks(::Type{IPPGroupConfig}) = (ipp_algorithm = OneOf(IPP_ALGORITHM_MAP),)
@@ -31,11 +85,12 @@ config_checks(::Type{IPPGroupConfig}) = (ipp_algorithm = OneOf(IPP_ALGORITHM_MAP
 struct IPPOptions{T <: IPPAlgorithm} <: AbstractIPPOptions
     ipp_algorithm::T
     solvers::Dict{String, <:HEMSolver}
+    mppdc::MPPDCSettings
 end
 
 """
 Construct IPPOptions with solvers defined as MOI.OptimizerWithAttributes instances or
-HEMSolver instances.
+HEMSolver instances. `mppdc` holds the MPPDC iteration settings (see [`MPPDCSettings`](@ref)).
 
 Review the functions that call `get_new_jump_model` for Dict key requirements.
 
@@ -58,7 +113,12 @@ julia> ipp_opts = IPPOptions(
 )
 ```
 """
-function IPPOptions(algorithm::IPPAlgorithm, solvers::Dict)
+function IPPOptions(
+    algorithm::IPPAlgorithm,
+    solvers::Dict;
+    mppdc::MPPDCSettings = MPPDCSettings(),
+)
+    check_settings(MPPDCSettings, mppdc)
     hem_solvers = Dict{String, HEMSolver}()
     for (key, val) in solvers
         if val isa MOI.OptimizerWithAttributes
@@ -68,7 +128,7 @@ function IPPOptions(algorithm::IPPAlgorithm, solvers::Dict)
         end
     end
 
-    return IPPOptions(algorithm, hem_solvers)
+    return IPPOptions(algorithm, hem_solvers, mppdc)
 end
 
 "`IPPOptions` for the `IPPGroup` section of a run config, using `solver` (e.g. `:Gurobi`)."
@@ -76,7 +136,7 @@ function IPPOptions(c::IPPGroupConfig, solver::Symbol)
     ipp_solvers = Dict()
     addsolvers_ipp!(ipp_solvers, :Ipopt)
     addsolvers_ipp!(ipp_solvers, solver)
-    return IPPOptions(IPP_ALGORITHM_MAP[c.ipp_algorithm], ipp_solvers)
+    return IPPOptions(IPP_ALGORITHM_MAP[c.ipp_algorithm], ipp_solvers; mppdc = c.mppdc)
 end
 
 abstract type AbstractIPPGroup <: AgentGroup end
@@ -2145,6 +2205,31 @@ function get_mccormick_bounds(
     ), first_update
 end
 
+"""
+Tolerance for [`remaining_existing_capacity`](@ref): a remainder this close to zero is treated as
+rounding error and set to zero.
+"""
+const REMAINING_CAPACITY_TOL = 1e-6
+
+"""
+Return existing capacity `existing` minus cumulative retirements `retired_before_window` for IPP
+`p`, technology `k` and zone `z`: the capacity that can still be retired in the look-ahead window.
+
+Values in `[-REMAINING_CAPACITY_TOL, 0)` are rounding error and return zero. A more negative value
+means more capacity was retired than existed. The upper-level problem is then infeasible
+(`Eq_sigma`/`Eq_sigma_stor`), so this raises an error naming the entry.
+"""
+function remaining_existing_capacity(existing, retired_before_window, p, k, z)
+    remaining = existing - retired_before_window
+    if remaining < -REMAINING_CAPACITY_TOL
+        error(
+            "Cumulative retirements exceed existing capacity for IPP $(p), technology $(k), " *
+            "zone $(z): existing $(existing), retired before this window $(retired_before_window).",
+        )
+    end
+    return max(remaining, 0.0)
+end
+
 function ipp_cap_upper(
     mcbnds, ipp, ipp_opts, p_star, model_data, delta_t,
     regulator, customers, der_aggregator, green_developer; 
@@ -2164,24 +2249,24 @@ function ipp_cap_upper(
     X_R_stor_cumu_L = initialize_param("x_R_stor_L", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z)
     X_R_stor_cumu_U = initialize_param("x_R_stor_U", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z)
     fill!(X_R_stor_cumu_U, NaN)
+    # Existing capacity p_star has left at the start of the window. It bounds cumulative
+    # retirements within the window (x_R_mce, x_stor_R_mce); Eq_sigma and Eq_sigma_stor enforce
+    # the same limit.
     for y in model_data.index_y
         for k in ipp.index_k_existing
             for z in model_data.index_z
-                # need to have constraints in the optimization as well
-                if k == Symbol("nuclear")
-                    # X_R_cumu_U(y, k, z, :) .= min(ipp.x_E_my(p_star, z, k) - ipp.x_R_cumu(p_star, k, z), 1.0)
-                    X_R_cumu_U(y, k, z, :) .= max(ipp.x_E_my(p_star, z, k) - ipp.x_R_cumu(p_star, k, z), 0.0)
-                else
-                    X_R_cumu_U(y, k, z, :) .= max(ipp.x_E_my(p_star, z, k) - ipp.x_R_cumu(p_star, k, z), 0.0)
-                end
+                X_R_cumu_U(y, k, z, :) .= remaining_existing_capacity(
+                    ipp.x_E_my(p_star, z, k), ipp.x_R_cumu(p_star, k, z), p_star, k, z,
+                )
             end
         end
     end
     for y in model_data.index_y
         for s in ipp.index_stor_existing
             for z in model_data.index_z
-                # need to have constraints in the optimization as well
-                X_R_stor_cumu_U(y, s, z, :) .= ipp.x_stor_E_my(p_star, z, s) - ipp.x_stor_R_cumu(p_star, s, z)
+                X_R_stor_cumu_U(y, s, z, :) .= remaining_existing_capacity(
+                    ipp.x_stor_E_my(p_star, z, s), ipp.x_stor_R_cumu(p_star, s, z), p_star, s, z,
+                )
             end
         end
     end
@@ -5413,6 +5498,144 @@ function ipp_cap_save_results(
     end
 end
 
+"""
+Summarize an IIS model (from `copy_conflict`): the number of constraints and variable bounds,
+and the count per constraint family (constraint name without its index) or per bounded variable
+family, largest first.
+"""
+function summarize_conflict(iis_model::JuMP.Model)
+    family(name) = isempty(name) ? "<unnamed>" : replace(name, r"\[.*$" => "")
+    bound_kind(::Type{<:MOI.LessThan}) = "upper bound"
+    bound_kind(::Type{<:MOI.GreaterThan}) = "lower bound"
+    bound_kind(::Type{<:MOI.EqualTo}) = "fixed value"
+    bound_kind(::Type{<:MOI.Interval}) = "interval bound"
+    bound_kind(::Type{S}) where {S} = string(nameof(S))
+
+    counts = Dict{String, Int}()
+    n_constraints = 0
+    n_bounds = 0
+    for (F, S) in list_of_constraint_types(iis_model)
+        for c in all_constraints(iis_model, F, S)
+            if F == VariableRef
+                n_bounds += 1
+                key = "$(bound_kind(S)) on $(family(JuMP.name(constraint_object(c).func)))"
+            else
+                n_constraints += 1
+                key = family(JuMP.name(c))
+            end
+            counts[key] = get(counts, key, 0) + 1
+        end
+    end
+
+    lines = ["IIS has $(n_constraints) constraints and $(n_bounds) variable bounds:"]
+    for (key, n) in sort(collect(counts); by = kv -> (-kv[2], kv[1]))
+        push!(lines, "  $(n) × $(key)")
+    end
+    return join(lines, "\n")
+end
+
+"""
+Compute an irreducible infeasible subsystem (IIS) of `model` and write it to `path`.
+
+Returns `(written, summary)`. If the solver finds a conflict, `written` is `true` and `summary` is
+from [`summarize_conflict`](@ref). Otherwise `written` is `false`, no file is written, and
+`summary` reports the conflict status.
+"""
+function write_conflict_report(model::JuMP.Model, path::AbstractString)
+    compute_conflict!(model)
+    conflict_status = MOI.get(model, MOI.ConflictStatus())
+    if conflict_status != MOI.CONFLICT_FOUND
+        return false, "No conflict found (conflict status $(conflict_status))."
+    end
+
+    iis_model, _ = copy_conflict(model)
+    # One constraint per line. print(iis_model) would skip all but 100 constraints of a large IIS.
+    open(path, "w") do io
+        for c in all_constraints(iis_model; include_variable_in_set_constraints = true)
+            println(io, c)
+        end
+    end
+    return true, summarize_conflict(iis_model)
+end
+
+"""
+Decide whether the MPPDC iteration for IPP `p_star` in `iteration_year` ended acceptably.
+
+`best_gap` is the smallest lower-level duality gap recorded for this year. Its solution is the one
+saved in `ipp`, possibly from an earlier equilibrium iteration. `upper_model` is the last upper-level
+model solved, and `upper_level_ever_solved` says whether any upper-level solve in this call succeeded.
+
+- Best gap at or below `settings.preferred_duality_gap`: log at info level.
+- Best gap above preferred but at or below `settings.acceptable_duality_gap`: log a warning.
+- Otherwise raise an error. If the last upper-level solve was not optimal, first write its IIS to
+  `export_file_path` and log a summary of it.
+"""
+function check_mppdc_result(
+    upper_model,
+    best_gap,
+    upper_level_ever_solved::Bool,
+    settings::MPPDCSettings,
+    p_star,
+    iteration_year,
+    export_file_path::AbstractString,
+)
+    preferred = settings.preferred_duality_gap
+    acceptable = settings.acceptable_duality_gap
+    label = "MPPDC problem for IPP $(p_star) in $(iteration_year)"
+    status = termination_status(upper_model)
+    last_solved = status in (OPTIMAL, LOCALLY_SOLVED)
+
+    if best_gap <= acceptable
+        if best_gap <= preferred
+            @info "$(label) solved with duality gap $(best_gap) ≤ preferred $(preferred)."
+        else
+            @warn "$(label) accepted with duality gap $(best_gap), above preferred $(preferred) " *
+                  "but within acceptable $(acceptable)."
+        end
+        if !upper_level_ever_solved
+            @warn "The upper level of the $(label) did not solve in any of $(settings.max_iter) " *
+                  "iterations (last status $(status)). Keeping the results from the earlier " *
+                  "equilibrium iteration with duality gap $(best_gap)."
+        elseif !last_solved
+            @warn "The last upper-level solve of the $(label) terminated as $(status). Results " *
+                  "are from the earlier iteration with duality gap $(best_gap)."
+        end
+        return
+    end
+
+    msg = if upper_level_ever_solved
+        "$(label) did not reach an acceptable duality gap after $(settings.max_iter) " *
+        "iterations: best gap $(best_gap) > acceptable $(acceptable)."
+    else
+        "$(label): the upper level did not solve in any of $(settings.max_iter) iterations."
+    end
+    if !last_solved
+        msg *= " The last upper-level solve terminated as $(status)."
+        iis_path = joinpath(export_file_path, "iis_ipp_$(p_star)_$(iteration_year).txt")
+        if report_conflict(upper_model, iis_path, "the last upper-level model of the $(label)")
+            msg *= " IIS written to $(iis_path)."
+        end
+    end
+    error(msg)
+end
+
+"""
+Compute the IIS of `model`, which did not solve, write it to `path` and log a summary (see
+[`write_conflict_report`](@ref)). `description` names the model in the log. Errors while
+computing the IIS are logged, not thrown. Returns whether the IIS was written.
+"""
+function report_conflict(model::JuMP.Model, path::AbstractString, description::AbstractString)
+    @warn "Computing the IIS of $(description)."
+    try
+        written, summary = write_conflict_report(model, path)
+        @warn "IIS of $(description)$(written ? ", written to $(path)" : ""):\n$(summary)"
+        return written
+    catch e
+        @warn "Could not compute the IIS of $(description)." exception = (e, catch_backtrace())
+        return false
+    end
+end
+
 function solve_agent_problem_ipp_cap(
     ipp::IPPGroup,
     ipp_opts::IPPOptions{MPPDCMERTransStorage},
@@ -5422,12 +5645,14 @@ function solve_agent_problem_ipp_cap(
     agent_store::AgentStore,
     w_iter,
     window_length,
-    jump_model
+    jump_model,
+    export_file_path::AbstractString,
 )
     regulator = get_agent(Regulator, agent_store)
     customers = get_agent(CustomerGroup, agent_store)
     der_aggregator = get_agent(DERAggregator, agent_store)
     green_developer = get_agent(GreenDeveloper, agent_store)
+    settings = ipp_opts.mppdc
 
     reg_year, reg_year_index = get_reg_year(model_data)
     #### !!!! we also need to do delayed update for customers.total_pv_stor_capacity_my, but need to figure out all the if-else in customer_group !!!! ####
@@ -5442,16 +5667,18 @@ function solve_agent_problem_ipp_cap(
 
     iteration_year = model_data.index_y_fix.elements[w_iter]
 
-    max_iter = 10
-    preferred_duality_gap = 0.05
-    acceptable_duality_gap = 0.2
-    bound_adjust = 0.5
+    max_iter = settings.max_iter
+    preferred_duality_gap = settings.preferred_duality_gap
+    acceptable_duality_gap = settings.acceptable_duality_gap
+    bound_adjust = settings.bound_adjust
 
     first_update = true
-    bound_size = 0.3
+    bound_size = settings.initial_bound_size
     lower_level_duality_gap = 1.0
     skip_lower = false
     WMDER_IPP = nothing
+    upper_level_ever_solved = false
+    lower_level_conflict_reported = false
 
     cust_year = customers.current_year
     dera_year = der_aggregator.current_year
@@ -5492,6 +5719,8 @@ function solve_agent_problem_ipp_cap(
             )
             push!(jump_model, MPPDCMER_lower)
             if termination_status(MPPDCMER_lower) != OPTIMAL
+                @info "Lower-level problem terminated as $(termination_status(MPPDCMER_lower)). " *
+                      "Retrying with the presolve solver settings."
                 lower_level_solver[1] = ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower_presolve"]
                 solver = lower_level_solver[1]
                 MPPDCMER_lower = ipp_cap_lower(
@@ -5499,9 +5728,23 @@ function solve_agent_problem_ipp_cap(
                     customers, der_aggregator, green_developer, solver
                 )
                 jump_model[end] = MPPDCMER_lower
-                # if termination_status(MPPDCMER_lower) != OPTIMAL
-                #     error("lower-level LP failed")
-                # end
+                if termination_status(MPPDCMER_lower) != OPTIMAL
+                    @warn "Lower-level problem for $(p_star) in $(iteration_year) terminated as " *
+                          "$(termination_status(MPPDCMER_lower)) with both solver settings " *
+                          "(primal status $(primal_status(MPPDCMER_lower)))."
+                    # The lower level dispatches fixed capacities with no unserved-energy slack,
+                    # so an IIS here can show a capacity shortfall. Computing an IIS can be slow,
+                    # so only the first failure for this IPP and year is reported.
+                    if !lower_level_conflict_reported &&
+                       termination_status(MPPDCMER_lower) in (INFEASIBLE, INFEASIBLE_OR_UNBOUNDED)
+                        lower_level_conflict_reported = true
+                        report_conflict(
+                            MPPDCMER_lower,
+                            joinpath(export_file_path, "iis_ipp_lower_$(p_star)_$(iteration_year).txt"),
+                            "the lower-level model for IPP $(p_star) in $(iteration_year)",
+                        )
+                    end
+                end
             end
 
             # TEMPORARY CODE FOR TESTING
@@ -5540,18 +5783,20 @@ function solve_agent_problem_ipp_cap(
 
         WMDER_IPP = ipp_cap_upper(
             mcbnds, ipp, ipp_opts, p_star, model_data, delta_t,
-            regulator, customers, der_aggregator, green_developer,
+            regulator, customers, der_aggregator, green_developer;
+            max_build = settings.max_build,
         )
         push!(jump_model, WMDER_IPP)
 
         if (termination_status(WMDER_IPP) != OPTIMAL) && (termination_status(WMDER_IPP) != LOCALLY_SOLVED)
-            bound_size = min(bound_size * (1.0 + bound_adjust), 0.9)
-            @info("Upper-level problem terminated as $(termination_status(WMDER_IPP)). Loosening McCormick bounds to $(bound_size).")
+            bound_size = min(bound_size * (1.0 + bound_adjust), settings.max_bound_size)
+            @info("Upper-level problem terminated as $(termination_status(WMDER_IPP)) " *
+                  "(primal status $(primal_status(WMDER_IPP))). Loosening McCormick bounds to $(bound_size).")
             skip_lower = true
             continue
         end
+        upper_level_ever_solved = true
 
-        objective_value(WMDER_IPP)
         lower_level_duality_gap = ipp_calc_duality_gap(
             WMDER_IPP, ipp, p_star, model_data, delta_t,
             customers, der_aggregator, green_developer
@@ -5577,21 +5822,10 @@ function solve_agent_problem_ipp_cap(
         end
     end
 
-    if (ipp.lower_level_duality_gap(reg_year_index) > acceptable_duality_gap)
-        msg = "MPPDC upper level never solved to optimality with an acceptable optimality gap, i.e., $(ipp.lower_level_duality_gap(reg_year_index)) > $(acceptable_duality_gap))."
-        if (termination_status(WMDER_IPP) != OPTIMAL)
-            @error "$(msg) In addition, MPPDC upper level did not solve to optimality and terminated as $(termination_status(WMDER_IPP)). Calling compute_conflict! and outputting information to iis_model_$(iteration_year).txt."
-            compute_conflict!(WMDER_IPP)
-            iis_model, _ = copy_conflict(WMDER_IPP)
-            print(iis_model)
-            f = open("iis_model_$(iteration_year).txt","w"); print(f, iis_model); close(f)
-            objective_value(WMDER_IPP)
-        else
-            error(msg)
-        end
-    end
-
-    @info "IPP Problem solved with duality gap $(ipp.lower_level_duality_gap(reg_year_index)) < $(preferred_duality_gap)."
+    check_mppdc_result(
+        WMDER_IPP, ipp.lower_level_duality_gap(reg_year_index), upper_level_ever_solved,
+        settings, p_star, iteration_year, export_file_path,
+    )
 
     return compute_difference_percentage_maximum_one_norm([
         (x_R_before, ipp.x_R_my),
@@ -5626,7 +5860,8 @@ function solve_agent_problem!(
                 agent_store,
                 w_iter,
                 window_length,
-                jump_model
+                jump_model,
+                export_file_path,
             )
         end
     end

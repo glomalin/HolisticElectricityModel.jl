@@ -321,9 +321,10 @@ type_description(T::Type) = _type_description(section_type(T))
 _type_description(::Type{String}) = "text"
 _type_description(::Type{Int}) = "integer"
 _type_description(::Type{Float64}) = "number"
-_type_description(T::Type) = string(T)
+_type_description(T::Type) = Configurations.is_option(T) ? "section" : string(T)
 
 function default_description(::Type{T}, field::Symbol) where {T}
+    Configurations.is_option(fieldtype(T, field)) && return "see below"
     default = config_default(T, field)
     default === Configurations.no_default && return "required"
     isnothing(default) && return "not set"
@@ -379,19 +380,42 @@ function config_reference_markdown()
             println(io, "This section is optional; every setting has a default.")
             println(io)
         end
-        docs = field_docstrings(T)
-        checks = config_checks(T)
-        println(io, "| Setting | Type | Default | Allowed values | Description |")
-        println(io, "|---|---|---|---|---|")
-        for field in fieldnames(T)
-            allowed = haskey(checks, field) ? describe_check(checks[field]) : ""
-            description = replace(strip(string(get(docs, field, ""))), "\n" => " ", "|" => "\\|")
-            println(
-                io,
-                "| `$(field)` | $(type_description(fieldtype(T, field))) | ",
-                "$(default_description(T, field)) | $(allowed) | $(description) |",
-            )
-        end
+        write_settings_table(io, T, string(section))
     end
     return String(take!(io))
+end
+
+"""
+Write the table of settings of config section type `T` to `io`, then a subsection for each
+section nested in it, named `<name>.<field>`.
+"""
+function write_settings_table(io::IO, ::Type{T}, name::AbstractString) where {T}
+    docs = field_docstrings(T)
+    checks = config_checks(T)
+    println(io, "| Setting | Type | Default | Allowed values | Description |")
+    println(io, "|---|---|---|---|---|")
+    for field in fieldnames(T)
+        allowed = haskey(checks, field) ? describe_check(checks[field]) : ""
+        description = replace(strip(string(get(docs, field, ""))), "\n" => " ", "|" => "\\|")
+        println(
+            io,
+            "| `$(field)` | $(type_description(fieldtype(T, field))) | ",
+            "$(default_description(T, field)) | $(allowed) | $(description) |",
+        )
+    end
+    for field in fieldnames(T)
+        S = fieldtype(T, field)
+        Configurations.is_option(S) || continue
+        println(io)
+        println(io, "### `$(name).$(field)`")
+        println(io)
+        println(io, type_docstring(S))
+        println(io)
+        if all(f -> config_default(S, f) !== Configurations.no_default, fieldnames(S))
+            println(io, "Optional; every setting has a default.")
+            println(io)
+        end
+        write_settings_table(io, S, "$(name).$(field)")
+    end
+    return
 end

@@ -19,11 +19,17 @@ struct OneOf <: ConfigCheck
 end
 OneOf(mapping::AbstractDict) = OneOf(sort!(collect(String.(keys(mapping)))))
 
-"The value must be between `min` and `max` (inclusive); `nothing` means no limit."
+"""
+The value must be between `min` and `max`, inclusive unless `open_min` or `open_max` is set;
+`nothing` means no limit.
+"""
 struct InRange <: ConfigCheck
     min::Union{Real, Nothing}
     max::Union{Real, Nothing}
+    open_min::Bool
+    open_max::Bool
 end
+InRange(min, max; open_min::Bool = false, open_max::Bool = false) = InRange(min, max, open_min, open_max)
 
 "The value must be an existing directory."
 struct IsDir <: ConfigCheck end
@@ -34,7 +40,9 @@ function check_value(c::OneOf, value)
 end
 
 function check_value(c::InRange, value)
-    if (!isnothing(c.min) && value < c.min) || (!isnothing(c.max) && value > c.max)
+    below = !isnothing(c.min) && (c.open_min ? value <= c.min : value < c.min)
+    above = !isnothing(c.max) && (c.open_max ? value >= c.max : value > c.max)
+    if below || above
         return "$(value) is not $(describe_check(c))"
     end
     return nothing
@@ -44,9 +52,13 @@ check_value(::IsDir, value) = isdir(value) ? nothing : "$(repr(value)) is not an
 
 describe_check(c::OneOf) = join(("`$(v)`" for v in c.values), ", ")
 function describe_check(c::InRange)
-    isnothing(c.max) && return "≥ $(c.min)"
-    isnothing(c.min) && return "≤ $(c.max)"
-    return "$(c.min) to $(c.max)"
+    if !isnothing(c.min) && !isnothing(c.max) && !c.open_min && !c.open_max
+        return "$(c.min) to $(c.max)"
+    end
+    limits = String[]
+    isnothing(c.min) || push!(limits, "$(c.open_min ? ">" : "≥") $(c.min)")
+    isnothing(c.max) || push!(limits, "$(c.open_max ? "<" : "≤") $(c.max)")
+    return join(limits, " and ")
 end
 describe_check(::IsDir) = "an existing directory"
 
@@ -57,9 +69,16 @@ Checks on the settings of config section type `T`, as a `NamedTuple` from settin
 config_checks(::Type) = (;)
 
 """
+Problems that involve more than one setting of config section type `T` (e.g. one setting must be
+at least another), for a section value `values`. Defaults to none.
+"""
+cross_setting_problems(::Type, values) = String[]
+
+"""
 Problems with `values` (any object with fields, or a `NamedTuple`) under the checks of config
 section type `T`, as messages starting with the setting name. Fields `values` lacks, and
-`nothing` values, are skipped.
+`nothing` values, are skipped. Sections nested in `values` are checked too, with messages
+starting `<section>.<setting>`.
 """
 function setting_problems(::Type{T}, values) where {T}
     problems = String[]
@@ -69,6 +88,14 @@ function setting_problems(::Type{T}, values) where {T}
         isnothing(value) && continue
         msg = check_value(check, value)
         isnothing(msg) || push!(problems, "$(field): $(msg)")
+    end
+    values isa T || return problems
+    append!(problems, cross_setting_problems(T, values))
+    for field in fieldnames(T)
+        value = getfield(values, field)
+        if Configurations.is_option(typeof(value))
+            append!(problems, ("$(field).$(p)" for p in setting_problems(typeof(value), value)))
+        end
     end
     return problems
 end

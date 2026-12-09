@@ -79,6 +79,16 @@ Regulator:
 IPPGroup:
   # CHOOSE ONE
   ipp_algorithm: "MPPDCMERTransStorage" # "LagrangeDecomposition", "MPPDCMER", "MIQP"
+  # OPTIONAL: settings for the MPPDC iteration (MPPDCMERTransStorage), shown with their defaults.
+  # Any setting left out keeps its default.
+  # mppdc:
+  #   max_iter: 10
+  #   preferred_duality_gap: 0.05
+  #   acceptable_duality_gap: 0.2
+  #   initial_bound_size: 0.3
+  #   bound_adjust: 0.5
+  #   max_bound_size: 0.9
+  #   max_build: 500.0
 
 # ------------------------------------------------------------------------------
 # Customer options
