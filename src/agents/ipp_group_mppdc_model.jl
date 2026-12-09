@@ -2,31 +2,129 @@
 # the lower-level dispatch problem, its dual, and the upper-level problem with McCormick
 # envelopes. The iteration that solves them is in ipp_group_mppdc_solve.jl.
 
-mutable struct McCormickBounds
-    eta_L::ParamArray
-    eta_U::ParamArray
-    lambda_L::ParamArray
-    lambda_U::ParamArray
-    theta_E_energy_L::ParamArray
-    theta_E_energy_U::ParamArray
-    theta_E_discharge_L::ParamArray
-    theta_E_discharge_U::ParamArray
-    theta_E_charge_L::ParamArray
-    theta_E_charge_U::ParamArray
-    pi_E_charge_L::ParamArray
-    pi_E_charge_U::ParamArray
-    kappa_E_L::ParamArray
-    kappa_E_U::ParamArray
-    theta_C_energy_L::ParamArray
-    theta_C_energy_U::ParamArray
-    theta_C_discharge_L::ParamArray
-    theta_C_discharge_U::ParamArray
-    theta_C_charge_L::ParamArray
-    theta_C_charge_U::ParamArray
-    pi_C_charge_L::ParamArray
-    pi_C_charge_U::ParamArray
-    kappa_C_L::ParamArray
-    kappa_C_U::ParamArray
+"""
+A bilinear term in the upper-level problem: the product of the dual of a lower-level
+constraint and one of `p_star`'s cumulative capacity variables, replaced by a variable and
+relaxed with a McCormick envelope. Each term's bounds come from that dual's value in the
+lower-level solution (see `get_mccormick_bounds`).
+
+- `name`: the dual variable in the upper-level model, and the key of the term's bounds
+- `lower_constraint`: the lower-level constraint whose dual it is
+- `lower_constraint_first_t`: a separate lower-level constraint for the first time step, or
+  `nothing` if `lower_constraint` covers every time step
+- `index`: the `IPPGroup` field holding the term's technology set
+- `capacity`: the capacity it multiplies: `:x_R` (existing generation, retired), `:x_C` (new
+  generation, built), `:x_stor_R` or `:x_stor_C` (the same for storage). The upper-level
+  variable is `<capacity>_mce`.
+"""
+struct McCormickTerm
+    name::Symbol
+    lower_constraint::Symbol
+    lower_constraint_first_t::Union{Symbol, Nothing}
+    index::Symbol
+    capacity::Symbol
+end
+
+"The variable that replaces `term`'s product in the upper-level model."
+product_variable_name(term::McCormickTerm) = Symbol("mce_$(term.name)_$(term.capacity)_p_star")
+
+"The name of one of `term`'s four envelope constraints; `corner` is LL, UU, LU or UL."
+envelope_constraint_name(term::McCormickTerm, corner) =
+    Symbol("Eq_mce_$(term.name)_$(term.capacity)_p_star_$(corner)")
+
+const MCCORMICK_TERMS = (
+    McCormickTerm(:eta, :Eq_primal_feasible_gen_max_E_lower, nothing, :index_k_existing, :x_R),
+    McCormickTerm(:lambda, :Eq_primal_feasible_gen_max_C_lower, nothing, :index_k_new, :x_C),
+    McCormickTerm(:theta_E_energy, :Eq_primal_feasible_energy_upper_bound_E_lower, nothing, :index_stor_existing, :x_stor_R),
+    McCormickTerm(:theta_E_discharge, :Eq_primal_feasible_discharge_upper_bound_E_lower, nothing, :index_stor_existing, :x_stor_R),
+    McCormickTerm(:theta_E_charge, :Eq_primal_feasible_charge_upper_bound_E_lower, nothing, :index_stor_existing, :x_stor_R),
+    McCormickTerm(
+        :pi_E_charge, :Eq_primal_feasible_charge_energy_upper_bound_E_lower,
+        :Eq_primal_feasible_charge_energy_upper_bound_E_0_lower, :index_stor_existing, :x_stor_R,
+    ),
+    McCormickTerm(:kappa_E, :Eq_primal_feasible_charge_discharge_upper_bound_E_lower, nothing, :index_stor_existing, :x_stor_R),
+    McCormickTerm(:theta_C_energy, :Eq_primal_feasible_energy_upper_bound_C_lower, nothing, :index_stor_new, :x_stor_C),
+    McCormickTerm(:theta_C_discharge, :Eq_primal_feasible_discharge_upper_bound_C_lower, nothing, :index_stor_new, :x_stor_C),
+    McCormickTerm(:theta_C_charge, :Eq_primal_feasible_charge_upper_bound_C_lower, nothing, :index_stor_new, :x_stor_C),
+    McCormickTerm(
+        :pi_C_charge, :Eq_primal_feasible_charge_energy_upper_bound_C_lower,
+        :Eq_primal_feasible_charge_energy_upper_bound_C_0_lower, :index_stor_new, :x_stor_C,
+    ),
+    McCormickTerm(:kappa_C, :Eq_primal_feasible_charge_discharge_upper_bound_C_lower, nothing, :index_stor_new, :x_stor_C),
+)
+
+"Lower (`L`) and upper (`U`) bounds on a McCormick term's dual, indexed by (y, tech, z, d, t)."
+struct DualWindow
+    L::ParamArray
+    U::ParamArray
+end
+
+"""
+Add the variable that replaces `term`'s product to the upper-level `model`, indexed by
+(y, tech, z, d, t).
+"""
+function add_mccormick_product_variable!(model, term::McCormickTerm, ipp, model_data)
+    name = product_variable_name(term)
+    model[name] = @variable(
+        model,
+        [model_data.index_y, getfield(ipp, term.index), model_data.index_z, model_data.index_d, model_data.index_t],
+        base_name = string(name),
+    )
+    return model[name]
+end
+
+"""
+Add the McCormick envelope of `term` to the upper-level `model`: four constraints that bound
+the product variable using the dual's `window` and the capacity's bounds `X_L` and `X_U`.
+"""
+function add_mccormick_envelope!(
+    model, term::McCormickTerm, window::DualWindow, X_L, X_U,
+    ipp, p_star, model_data, constraint_scaling,
+)
+    mce = model[product_variable_name(term)]
+    dual_var = model[term.name]
+    x = model[Symbol(term.capacity, "_mce")]
+    L = window.L
+    U = window.U
+    index_y = model_data.index_y
+    index_s = getfield(ipp, term.index)
+    index_z = model_data.index_z
+    index_d = model_data.index_d
+    index_t = model_data.index_t
+
+    name = envelope_constraint_name(term, "LL")
+    model[name] = @constraint(
+        model,
+        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
+        mce[y, s, z, d, t] / constraint_scaling >= (X_L(y, s, z) * dual_var[y, p_star, s, z, d, t] +
+        L(y, s, z, d, t) * x[y, s, z] - L(y, s, z, d, t) * X_L(y, s, z)) / constraint_scaling,
+        base_name = string(name),
+    )
+    name = envelope_constraint_name(term, "UU")
+    model[name] = @constraint(
+        model,
+        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
+        mce[y, s, z, d, t] / constraint_scaling >= (- U(y, s, z, d, t) * X_U(y, s, z) +
+        U(y, s, z, d, t) * x[y, s, z] + dual_var[y, p_star, s, z, d, t] * X_U(y, s, z)) / constraint_scaling,
+        base_name = string(name),
+    )
+    name = envelope_constraint_name(term, "LU")
+    model[name] = @constraint(
+        model,
+        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
+        mce[y, s, z, d, t] / constraint_scaling <= (X_U(y, s, z) * dual_var[y, p_star, s, z, d, t] -
+        L(y, s, z, d, t) * X_U(y, s, z) + L(y, s, z, d, t) * x[y, s, z]) / constraint_scaling,
+        base_name = string(name),
+    )
+    name = envelope_constraint_name(term, "UL")
+    model[name] = @constraint(
+        model,
+        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
+        mce[y, s, z, d, t] / constraint_scaling <= (U(y, s, z, d, t) * x[y, s, z] -
+        U(y, s, z, d, t) * X_L(y, s, z) + X_L(y, s, z) * dual_var[y, p_star, s, z, d, t]) / constraint_scaling,
+        base_name = string(name),
+    )
+    return
 end
 
 ##################### add transmission and storage #####################
@@ -1084,55 +1182,22 @@ function ipp_cap_upper(
     )
 
     # Variables that Represent Bilinear Terms
-    @variable(
-        WMDER_IPP,
-        mce_eta_x_R_p_star[model_data.index_y, ipp.index_k_existing, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
-    @variable(
-        WMDER_IPP,
-        mce_lambda_x_C_p_star[model_data.index_y, ipp.index_k_new, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
-    @variable(
-        WMDER_IPP,
-        mce_theta_E_energy_x_stor_R_p_star[model_data.index_y, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
-    @variable(
-        WMDER_IPP,
-        mce_theta_E_discharge_x_stor_R_p_star[model_data.index_y, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
-    @variable(
-        WMDER_IPP,
-        mce_theta_E_charge_x_stor_R_p_star[model_data.index_y, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
-    @variable(
-        WMDER_IPP,
-        mce_pi_E_charge_x_stor_R_p_star[model_data.index_y, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
-    @variable(
-        WMDER_IPP,
-        mce_kappa_E_x_stor_R_p_star[model_data.index_y, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
-
-    @variable(
-        WMDER_IPP,
-        mce_theta_C_energy_x_stor_C_p_star[model_data.index_y, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
-    @variable(
-        WMDER_IPP,
-        mce_theta_C_discharge_x_stor_C_p_star[model_data.index_y, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
-    @variable(
-        WMDER_IPP,
-        mce_theta_C_charge_x_stor_C_p_star[model_data.index_y, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
-    @variable(
-        WMDER_IPP,
-        mce_pi_C_charge_x_stor_C_p_star[model_data.index_y, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
-    @variable(
-        WMDER_IPP,
-        mce_kappa_C_x_stor_C_p_star[model_data.index_y, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t],
-    )
+    for term in MCCORMICK_TERMS
+        add_mccormick_product_variable!(WMDER_IPP, term, ipp, model_data)
+    end
+    # Used in the strong-duality constraint below
+    mce_eta_x_R_p_star = WMDER_IPP[:mce_eta_x_R_p_star]
+    mce_lambda_x_C_p_star = WMDER_IPP[:mce_lambda_x_C_p_star]
+    mce_theta_E_energy_x_stor_R_p_star = WMDER_IPP[:mce_theta_E_energy_x_stor_R_p_star]
+    mce_theta_E_discharge_x_stor_R_p_star = WMDER_IPP[:mce_theta_E_discharge_x_stor_R_p_star]
+    mce_theta_E_charge_x_stor_R_p_star = WMDER_IPP[:mce_theta_E_charge_x_stor_R_p_star]
+    mce_pi_E_charge_x_stor_R_p_star = WMDER_IPP[:mce_pi_E_charge_x_stor_R_p_star]
+    mce_kappa_E_x_stor_R_p_star = WMDER_IPP[:mce_kappa_E_x_stor_R_p_star]
+    mce_theta_C_energy_x_stor_C_p_star = WMDER_IPP[:mce_theta_C_energy_x_stor_C_p_star]
+    mce_theta_C_discharge_x_stor_C_p_star = WMDER_IPP[:mce_theta_C_discharge_x_stor_C_p_star]
+    mce_theta_C_charge_x_stor_C_p_star = WMDER_IPP[:mce_theta_C_charge_x_stor_C_p_star]
+    mce_pi_C_charge_x_stor_C_p_star = WMDER_IPP[:mce_pi_C_charge_x_stor_C_p_star]
+    mce_kappa_C_x_stor_C_p_star = WMDER_IPP[:mce_kappa_C_x_stor_C_p_star]
 
     # Cumulative Retirement of p_star
     @variable(WMDER_IPP, x_R_mce[model_data.index_y, ipp.index_k_existing, model_data.index_z] >= 0)
@@ -2965,593 +3030,18 @@ function ipp_cap_upper(
 
     # McCormick-envelope relaxation
     # apply constraint_scaling here
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_eta_x_R_p_star_LL[
-            y in model_data.index_y,
-            k in ipp.index_k_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_eta_x_R_p_star[y, k, z, d, t] / constraint_scaling >= (X_R_cumu_L(y, k, z) * eta[y, p_star, k, z, d, t] + 
-        mcbnds.eta_L(y, k, z, d, t) * x_R_mce[y, k, z] - mcbnds.eta_L(y, k, z, d, t) * X_R_cumu_L(y, k, z)) / constraint_scaling
+    capacity_bounds = Dict(
+        :x_R => (X_R_cumu_L, X_R_cumu_U),
+        :x_C => (X_C_cumu_L, X_C_cumu_U),
+        :x_stor_R => (X_R_stor_cumu_L, X_R_stor_cumu_U),
+        :x_stor_C => (X_C_stor_cumu_L, X_C_stor_cumu_U),
     )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_eta_x_R_p_star_UU[
-            y in model_data.index_y,
-            k in ipp.index_k_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_eta_x_R_p_star[y, k, z, d, t] / constraint_scaling >= (- mcbnds.eta_U(y, k, z, d, t) * X_R_cumu_U(y, k, z) +
-        mcbnds.eta_U(y, k, z, d, t) * x_R_mce[y, k, z] + eta[y, p_star, k, z, d, t] * X_R_cumu_U(y, k, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_eta_x_R_p_star_LU[
-            y in model_data.index_y,
-            k in ipp.index_k_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_eta_x_R_p_star[y, k, z, d, t] / constraint_scaling <= (X_R_cumu_U(y, k, z) * eta[y, p_star, k, z, d, t] -
-        mcbnds.eta_L(y, k, z, d, t) * X_R_cumu_U(y, k, z) + mcbnds.eta_L(y, k, z, d, t) * x_R_mce[y, k, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_eta_x_R_p_star_UL[
-            y in model_data.index_y,
-            k in ipp.index_k_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_eta_x_R_p_star[y, k, z, d, t] / constraint_scaling <= (mcbnds.eta_U(y, k, z, d, t) * x_R_mce[y, k, z] -
-        mcbnds.eta_U(y, k, z, d, t) * X_R_cumu_L(y, k, z) + X_R_cumu_L(y, k, z) * eta[y, p_star, k, z, d, t]) / constraint_scaling
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_lambda_x_C_p_star_LL[
-            y in model_data.index_y,
-            k in ipp.index_k_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_lambda_x_C_p_star[y, k, z, d, t] / constraint_scaling >= (X_C_cumu_L(y, k, z) * lambda[y, p_star, k, z, d, t] + 
-        mcbnds.lambda_L(y, k, z, d, t) * x_C_mce[y, k, z] - mcbnds.lambda_L(y, k, z, d, t) * X_C_cumu_L(y, k, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_lambda_x_C_p_star_UU[
-            y in model_data.index_y,
-            k in ipp.index_k_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_lambda_x_C_p_star[y, k, z, d, t] / constraint_scaling >= (- mcbnds.lambda_U(y, k, z, d, t) * X_C_cumu_U(y, k, z) +
-        mcbnds.lambda_U(y, k, z, d, t) * x_C_mce[y, k, z] + lambda[y, p_star, k, z, d, t] * X_C_cumu_U(y, k, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_lambda_x_C_p_star_LU[
-            y in model_data.index_y,
-            k in ipp.index_k_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_lambda_x_C_p_star[y, k, z, d, t] / constraint_scaling <= (X_C_cumu_U(y, k, z) * lambda[y, p_star, k, z, d, t] -
-        mcbnds.lambda_L(y, k, z, d, t) * X_C_cumu_U(y, k, z) + mcbnds.lambda_L(y, k, z, d, t) * x_C_mce[y, k, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_lambda_x_C_p_star_UL[
-            y in model_data.index_y,
-            k in ipp.index_k_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_lambda_x_C_p_star[y, k, z, d, t] / constraint_scaling <= (mcbnds.lambda_U(y, k, z, d, t) * x_C_mce[y, k, z] -
-        mcbnds.lambda_U(y, k, z, d, t) * X_C_cumu_L(y, k, z) + X_C_cumu_L(y, k, z) * lambda[y, p_star, k, z, d, t]) / constraint_scaling
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_energy_x_stor_R_p_star_LL[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_energy_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling >= (X_R_stor_cumu_L(y, s, z) * theta_E_energy[y, p_star, s, z, d, t] + 
-        mcbnds.theta_E_energy_L(y, s, z, d, t) * x_stor_R_mce[y, s, z] - mcbnds.theta_E_energy_L(y, s, z, d, t) * X_R_stor_cumu_L(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_energy_x_stor_R_p_star_UU[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_energy_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling >= (- mcbnds.theta_E_energy_U(y, s, z, d, t) * X_R_stor_cumu_U(y, s, z) +
-        mcbnds.theta_E_energy_U(y, s, z, d, t) * x_stor_R_mce[y, s, z] + theta_E_energy[y, p_star, s, z, d, t] * X_R_stor_cumu_U(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_energy_x_stor_R_p_star_LU[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_energy_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling <= (X_R_stor_cumu_U(y, s, z) * theta_E_energy[y, p_star, s, z, d, t] -
-        mcbnds.theta_E_energy_L(y, s, z, d, t) * X_R_stor_cumu_U(y, s, z) + mcbnds.theta_E_energy_L(y, s, z, d, t) * x_stor_R_mce[y, s, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_energy_x_stor_R_p_star_UL[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_energy_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling <= (mcbnds.theta_E_energy_U(y, s, z, d, t) * x_stor_R_mce[y, s, z] -
-        mcbnds.theta_E_energy_U(y, s, z, d, t) * X_R_stor_cumu_L(y, s, z) + X_R_stor_cumu_L(y, s, z) * theta_E_energy[y, p_star, s, z, d, t]) / constraint_scaling
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_discharge_x_stor_R_p_star_LL[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_discharge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling >= (X_R_stor_cumu_L(y, s, z) * theta_E_discharge[y, p_star, s, z, d, t] + 
-        mcbnds.theta_E_discharge_L(y, s, z, d, t) * x_stor_R_mce[y, s, z] - mcbnds.theta_E_discharge_L(y, s, z, d, t) * X_R_stor_cumu_L(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_discharge_x_stor_R_p_star_UU[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_discharge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling >= (- mcbnds.theta_E_discharge_U(y, s, z, d, t) * X_R_stor_cumu_U(y, s, z) +
-        mcbnds.theta_E_discharge_U(y, s, z, d, t) * x_stor_R_mce[y, s, z] + theta_E_discharge[y, p_star, s, z, d, t] * X_R_stor_cumu_U(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_discharge_x_stor_R_p_star_LU[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_discharge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling <= (X_R_stor_cumu_U(y, s, z) * theta_E_discharge[y, p_star, s, z, d, t] -
-        mcbnds.theta_E_discharge_L(y, s, z, d, t) * X_R_stor_cumu_U(y, s, z) + mcbnds.theta_E_discharge_L(y, s, z, d, t) * x_stor_R_mce[y, s, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_discharge_x_stor_R_p_star_UL[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_discharge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling <= (mcbnds.theta_E_discharge_U(y, s, z, d, t) * x_stor_R_mce[y, s, z] -
-        mcbnds.theta_E_discharge_U(y, s, z, d, t) * X_R_stor_cumu_L(y, s, z) + X_R_stor_cumu_L(y, s, z) * theta_E_discharge[y, p_star, s, z, d, t]) / constraint_scaling
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_charge_x_stor_R_p_star_LL[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_charge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling >= (X_R_stor_cumu_L(y, s, z) * theta_E_charge[y, p_star, s, z, d, t] + 
-        mcbnds.theta_E_charge_L(y, s, z, d, t) * x_stor_R_mce[y, s, z] - mcbnds.theta_E_charge_L(y, s, z, d, t) * X_R_stor_cumu_L(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_charge_x_stor_R_p_star_UU[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_charge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling >= (- mcbnds.theta_E_charge_U(y, s, z, d, t) * X_R_stor_cumu_U(y, s, z) +
-        mcbnds.theta_E_charge_U(y, s, z, d, t) * x_stor_R_mce[y, s, z] + theta_E_charge[y, p_star, s, z, d, t] * X_R_stor_cumu_U(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_charge_x_stor_R_p_star_LU[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_charge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling <= (X_R_stor_cumu_U(y, s, z) * theta_E_charge[y, p_star, s, z, d, t] -
-        mcbnds.theta_E_charge_L(y, s, z, d, t) * X_R_stor_cumu_U(y, s, z) + mcbnds.theta_E_charge_L(y, s, z, d, t) * x_stor_R_mce[y, s, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_E_charge_x_stor_R_p_star_UL[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_E_charge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling <= (mcbnds.theta_E_charge_U(y, s, z, d, t) * x_stor_R_mce[y, s, z] -
-        mcbnds.theta_E_charge_U(y, s, z, d, t) * X_R_stor_cumu_L(y, s, z) + X_R_stor_cumu_L(y, s, z) * theta_E_charge[y, p_star, s, z, d, t]) / constraint_scaling
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_pi_E_charge_x_stor_R_p_star_LL[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_pi_E_charge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling >= (X_R_stor_cumu_L(y, s, z) * pi_E_charge[y, p_star, s, z, d, t] + 
-        mcbnds.pi_E_charge_L(y, s, z, d, t) * x_stor_R_mce[y, s, z] - mcbnds.pi_E_charge_L(y, s, z, d, t) * X_R_stor_cumu_L(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_pi_E_charge_x_stor_R_p_star_UU[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_pi_E_charge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling >= (- mcbnds.pi_E_charge_U(y, s, z, d, t) * X_R_stor_cumu_U(y, s, z) +
-        mcbnds.pi_E_charge_U(y, s, z, d, t) * x_stor_R_mce[y, s, z] + pi_E_charge[y, p_star, s, z, d, t] * X_R_stor_cumu_U(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_pi_E_charge_x_stor_R_p_star_LU[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_pi_E_charge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling <= (X_R_stor_cumu_U(y, s, z) * pi_E_charge[y, p_star, s, z, d, t] -
-        mcbnds.pi_E_charge_L(y, s, z, d, t) * X_R_stor_cumu_U(y, s, z) + mcbnds.pi_E_charge_L(y, s, z, d, t) * x_stor_R_mce[y, s, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_pi_E_charge_x_stor_R_p_star_UL[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_pi_E_charge_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling <= (mcbnds.pi_E_charge_U(y, s, z, d, t) * x_stor_R_mce[y, s, z] -
-        mcbnds.pi_E_charge_U(y, s, z, d, t) * X_R_stor_cumu_L(y, s, z) + X_R_stor_cumu_L(y, s, z) * pi_E_charge[y, p_star, s, z, d, t]) / constraint_scaling
-    )
-    
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_kappa_E_x_stor_R_p_star_LL[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_kappa_E_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling >= (X_R_stor_cumu_L(y, s, z) * kappa_E[y, p_star, s, z, d, t] + 
-        mcbnds.kappa_E_L(y, s, z, d, t) * x_stor_R_mce[y, s, z] - mcbnds.kappa_E_L(y, s, z, d, t) * X_R_stor_cumu_L(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_kappa_E_x_stor_R_p_star_UU[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_kappa_E_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling >= (- mcbnds.kappa_E_U(y, s, z, d, t) * X_R_stor_cumu_U(y, s, z) +
-        mcbnds.kappa_E_U(y, s, z, d, t) * x_stor_R_mce[y, s, z] + kappa_E[y, p_star, s, z, d, t] * X_R_stor_cumu_U(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_kappa_E_x_stor_R_p_star_LU[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_kappa_E_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling <= (X_R_stor_cumu_U(y, s, z) * kappa_E[y, p_star, s, z, d, t] -
-        mcbnds.kappa_E_L(y, s, z, d, t) * X_R_stor_cumu_U(y, s, z) + mcbnds.kappa_E_L(y, s, z, d, t) * x_stor_R_mce[y, s, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_kappa_E_x_stor_R_p_star_UL[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_kappa_E_x_stor_R_p_star[y, s, z, d, t] / constraint_scaling <= (mcbnds.kappa_E_U(y, s, z, d, t) * x_stor_R_mce[y, s, z] -
-        mcbnds.kappa_E_U(y, s, z, d, t) * X_R_stor_cumu_L(y, s, z) + X_R_stor_cumu_L(y, s, z) * kappa_E[y, p_star, s, z, d, t]) / constraint_scaling
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_energy_x_stor_C_p_star_LL[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_energy_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling >= (X_C_stor_cumu_L(y, s, z) * theta_C_energy[y, p_star, s, z, d, t] + 
-        mcbnds.theta_C_energy_L(y, s, z, d, t) * x_stor_C_mce[y, s, z] - mcbnds.theta_C_energy_L(y, s, z, d, t) * X_C_stor_cumu_L(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_energy_x_stor_C_p_star_UU[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_energy_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling >= (- mcbnds.theta_C_energy_U(y, s, z, d, t) * X_C_stor_cumu_U(y, s, z) +
-        mcbnds.theta_C_energy_U(y, s, z, d, t) * x_stor_C_mce[y, s, z] + theta_C_energy[y, p_star, s, z, d, t] * X_C_stor_cumu_U(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_energy_x_stor_C_p_star_LU[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_energy_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling <= (X_C_stor_cumu_U(y, s, z) * theta_C_energy[y, p_star, s, z, d, t] -
-        mcbnds.theta_C_energy_L(y, s, z, d, t) * X_C_stor_cumu_U(y, s, z) + mcbnds.theta_C_energy_L(y, s, z, d, t) * x_stor_C_mce[y, s, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_energy_x_stor_C_p_star_UL[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_energy_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling <= (mcbnds.theta_C_energy_U(y, s, z, d, t) * x_stor_C_mce[y, s, z] -
-        mcbnds.theta_C_energy_U(y, s, z, d, t) * X_C_stor_cumu_L(y, s, z) + X_C_stor_cumu_L(y, s, z) * theta_C_energy[y, p_star, s, z, d, t]) / constraint_scaling
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_discharge_x_stor_C_p_star_LL[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_discharge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling >= (X_C_stor_cumu_L(y, s, z) * theta_C_discharge[y, p_star, s, z, d, t] + 
-        mcbnds.theta_C_discharge_L(y, s, z, d, t) * x_stor_C_mce[y, s, z] - mcbnds.theta_C_discharge_L(y, s, z, d, t) * X_C_stor_cumu_L(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_discharge_x_stor_C_p_star_UU[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_discharge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling >= (- mcbnds.theta_C_discharge_U(y, s, z, d, t) * X_C_stor_cumu_U(y, s, z) +
-        mcbnds.theta_C_discharge_U(y, s, z, d, t) * x_stor_C_mce[y, s, z] + theta_C_discharge[y, p_star, s, z, d, t] * X_C_stor_cumu_U(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_discharge_x_stor_C_p_star_LU[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_discharge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling <= (X_C_stor_cumu_U(y, s, z) * theta_C_discharge[y, p_star, s, z, d, t] -
-        mcbnds.theta_C_discharge_L(y, s, z, d, t) * X_C_stor_cumu_U(y, s, z) + mcbnds.theta_C_discharge_L(y, s, z, d, t) * x_stor_C_mce[y, s, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_discharge_x_stor_C_p_star_UL[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_discharge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling <= (mcbnds.theta_C_discharge_U(y, s, z, d, t) * x_stor_C_mce[y, s, z] -
-        mcbnds.theta_C_discharge_U(y, s, z, d, t) * X_C_stor_cumu_L(y, s, z) + X_C_stor_cumu_L(y, s, z) * theta_C_discharge[y, p_star, s, z, d, t]) / constraint_scaling
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_charge_x_stor_C_p_star_LL[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_charge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling >= (X_C_stor_cumu_L(y, s, z) * theta_C_charge[y, p_star, s, z, d, t] + 
-        mcbnds.theta_C_charge_L(y, s, z, d, t) * x_stor_C_mce[y, s, z] - mcbnds.theta_C_charge_L(y, s, z, d, t) * X_C_stor_cumu_L(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_charge_x_stor_C_p_star_UU[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_charge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling >= (- mcbnds.theta_C_charge_U(y, s, z, d, t) * X_C_stor_cumu_U(y, s, z) +
-        mcbnds.theta_C_charge_U(y, s, z, d, t) * x_stor_C_mce[y, s, z] + theta_C_charge[y, p_star, s, z, d, t] * X_C_stor_cumu_U(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_charge_x_stor_C_p_star_LU[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_charge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling <= (X_C_stor_cumu_U(y, s, z) * theta_C_charge[y, p_star, s, z, d, t] -
-        mcbnds.theta_C_charge_L(y, s, z, d, t) * X_C_stor_cumu_U(y, s, z) + mcbnds.theta_C_charge_L(y, s, z, d, t) * x_stor_C_mce[y, s, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_theta_C_charge_x_stor_C_p_star_UL[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_theta_C_charge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling <= (mcbnds.theta_C_charge_U(y, s, z, d, t) * x_stor_C_mce[y, s, z] -
-        mcbnds.theta_C_charge_U(y, s, z, d, t) * X_C_stor_cumu_L(y, s, z) + X_C_stor_cumu_L(y, s, z) * theta_C_charge[y, p_star, s, z, d, t]) / constraint_scaling
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_pi_C_charge_x_stor_C_p_star_LL[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_pi_C_charge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling >= (X_C_stor_cumu_L(y, s, z) * pi_C_charge[y, p_star, s, z, d, t] + 
-        mcbnds.pi_C_charge_L(y, s, z, d, t) * x_stor_C_mce[y, s, z] - mcbnds.pi_C_charge_L(y, s, z, d, t) * X_C_stor_cumu_L(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_pi_C_charge_x_stor_C_p_star_UU[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_pi_C_charge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling >= (- mcbnds.pi_C_charge_U(y, s, z, d, t) * X_C_stor_cumu_U(y, s, z) +
-        mcbnds.pi_C_charge_U(y, s, z, d, t) * x_stor_C_mce[y, s, z] + pi_C_charge[y, p_star, s, z, d, t] * X_C_stor_cumu_U(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_pi_C_charge_x_stor_C_p_star_LU[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_pi_C_charge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling <= (X_C_stor_cumu_U(y, s, z) * pi_C_charge[y, p_star, s, z, d, t] -
-        mcbnds.pi_C_charge_L(y, s, z, d, t) * X_C_stor_cumu_U(y, s, z) + mcbnds.pi_C_charge_L(y, s, z, d, t) * x_stor_C_mce[y, s, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_pi_C_charge_x_stor_C_p_star_UL[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_pi_C_charge_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling <= (mcbnds.pi_C_charge_U(y, s, z, d, t) * x_stor_C_mce[y, s, z] -
-        mcbnds.pi_C_charge_U(y, s, z, d, t) * X_C_stor_cumu_L(y, s, z) + X_C_stor_cumu_L(y, s, z) * pi_C_charge[y, p_star, s, z, d, t]) / constraint_scaling
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_kappa_C_x_stor_C_p_star_LL[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_kappa_C_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling >= (X_C_stor_cumu_L(y, s, z) * kappa_C[y, p_star, s, z, d, t] + 
-        mcbnds.kappa_C_L(y, s, z, d, t) * x_stor_C_mce[y, s, z] - mcbnds.kappa_C_L(y, s, z, d, t) * X_C_stor_cumu_L(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_kappa_C_x_stor_C_p_star_UU[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_kappa_C_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling >= (- mcbnds.kappa_C_U(y, s, z, d, t) * X_C_stor_cumu_U(y, s, z) +
-        mcbnds.kappa_C_U(y, s, z, d, t) * x_stor_C_mce[y, s, z] + kappa_C[y, p_star, s, z, d, t] * X_C_stor_cumu_U(y, s, z)) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_kappa_C_x_stor_C_p_star_LU[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_kappa_C_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling <= (X_C_stor_cumu_U(y, s, z) * kappa_C[y, p_star, s, z, d, t] -
-        mcbnds.kappa_C_L(y, s, z, d, t) * X_C_stor_cumu_U(y, s, z) + mcbnds.kappa_C_L(y, s, z, d, t) * x_stor_C_mce[y, s, z]) / constraint_scaling
-    )
-    @constraint(
-        WMDER_IPP,
-        Eq_mce_kappa_C_x_stor_C_p_star_UL[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t
-        ],
-        mce_kappa_C_x_stor_C_p_star[y, s, z, d, t] / constraint_scaling <= (mcbnds.kappa_C_U(y, s, z, d, t) * x_stor_C_mce[y, s, z] -
-        mcbnds.kappa_C_U(y, s, z, d, t) * X_C_stor_cumu_L(y, s, z) + X_C_stor_cumu_L(y, s, z) * kappa_C[y, p_star, s, z, d, t]) / constraint_scaling
-    )
+    for term in MCCORMICK_TERMS
+        X_L, X_U = capacity_bounds[term.capacity]
+        add_mccormick_envelope!(
+            WMDER_IPP, term, mcbnds[term.name], X_L, X_U, ipp, p_star, model_data, constraint_scaling,
+        )
+    end
 
     if length(ipp.index_p) >= 2
         # planning_reserves_cap =

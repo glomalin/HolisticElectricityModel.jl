@@ -2,325 +2,104 @@
 # McCormick bounds from the lower-level duals, the duality gap, saving results, and IIS
 # reports when a solve fails. The models are built in ipp_group_mppdc_model.jl.
 
-function get_mccormick_bounds(
-    MPPDCMER_lower, ipp, p_star, model_data, w_iter; 
-    bound_size=0.1, first_update=true, skip_lower=false
-)
+"""
+The bound on a McCormick term's dual when the dual was exactly 0 in the lower-level solution.
+The window is then `[0, MCCORMICK_UPPER_IF_ZERO]` whatever the bound size.
+"""
+const MCCORMICK_UPPER_IF_ZERO = 100.0
 
-    if !skip_lower && ((termination_status(MPPDCMER_lower) == OPTIMAL) || (termination_status(MPPDCMER_lower) == LOCALLY_SOLVED))
+"An empty parameter for one McCormick term, indexed by (y, tech, z, d, t) for the current years."
+function mccormick_param(name, term::McCormickTerm, ipp, model_data)
+    return initialize_param(
+        name, deepcopy(model_data.index_y), getfield(ipp, term.index),
+        model_data.index_z, model_data.index_d, model_data.index_t,
+    )
+end
+
+"""
+The absolute values of `term`'s duals for `p_star` in the solved lower-level model. The lower
+level's years are shifted by `year_shift` from the current years.
+"""
+function lower_level_duals(lower, term::McCormickTerm, ipp, p_star, model_data, year_shift)
+    duals = mccormick_param("$(term.name)_param", term, ipp, model_data)
+    fill!(duals, NaN)
+    first_t = first(model_data.index_t.elements)
+    for y in model_data.index_y, s in getfield(ipp, term.index), z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+        con = if !isnothing(term.lower_constraint_first_t) && t == first_t
+            term.lower_constraint_first_t
+        else
+            term.lower_constraint
+        end
+        y_minus = Symbol(model_data.year(y) + year_shift)
+        duals(y, s, z, d, t, :) .= abs(dual.(lower[con][y_minus, p_star, s, z, d, t]))
+    end
+    return duals
+end
+
+"""
+`previous`, a set of duals from an earlier lower-level solve, re-indexed to the current years:
+the i-th current year takes the values of `previous`'s i-th year.
+"""
+function shift_duals_to_current_years(previous, term::McCormickTerm, ipp, model_data)
+    duals = mccormick_param("$(term.name)_param", term, ipp, model_data)
+    for (i, y) in enumerate(model_data.index_y)
+        y_before = previous.dims[1][i]
+        for s in getfield(ipp, term.index), z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+            duals(y, s, z, d, t, :) .= previous(y_before, s, z, d, t)
+        end
+    end
+    return duals
+end
+
+"""
+The window `[p(1 - bound_size), p(1 + bound_size)]` around each dual value `p` in `duals`, or
+`[0, MCCORMICK_UPPER_IF_ZERO]` where `p` is 0.
+"""
+function dual_window(duals, term::McCormickTerm, ipp, model_data, bound_size)
+    L = mccormick_param("$(term.name)_L", term, ipp, model_data)
+    U = mccormick_param("$(term.name)_U", term, ipp, model_data)
+    for y in model_data.index_y, s in getfield(ipp, term.index), z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+        p = duals(y, s, z, d, t)
+        U(y, s, z, d, t, :) .= p == 0.0 ? MCCORMICK_UPPER_IF_ZERO : p * (1.0 + bound_size)
+        L(y, s, z, d, t, :) .= p == 0.0 ? 0.0 : p * (1.0 - bound_size)
+    end
+    return DualWindow(L, U)
+end
+
+"""
+McCormick bounds for the upper-level problem, a `DualWindow` per term name in
+`MCCORMICK_TERMS`, of size `bound_size` around the lower-level duals.
+
+The duals come from `lower` if it solved (and `skip_lower` is false); they are then kept in
+`ipp.last_lower_duals`. Otherwise the last kept duals are used.
+"""
+function get_mccormick_bounds(lower, ipp, p_star, model_data; bound_size, skip_lower = false)
+    if !skip_lower && termination_status(lower) in (OPTIMAL, LOCALLY_SOLVED)
         @info("Lower-level problem completed successfully. Calculate and save McCormick bound parameters.")
-
-        diff = model_data.year(axes(MPPDCMER_lower[:y_E_bounds])[1][1]) - model_data.year(first(model_data.index_y))
-
-        eta_param = initialize_param("eta_param", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(eta_param, NaN)
-        for y in model_data.index_y, k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-            y_minus = Symbol(model_data.year(y) + diff)
-            eta_param(y, k, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_gen_max_E_lower][y_minus, p_star, k, z, d, t]))
-        end
-        first_update ? push!(ipp.eta_param_vec, eta_param) : ipp.eta_param_vec[end] = eta_param
-
-        lambda_param = initialize_param("lambda_param", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(lambda_param, NaN)
-        for y in model_data.index_y, k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-            y_minus = Symbol(model_data.year(y) + diff)
-            lambda_param(y, k, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_gen_max_C_lower][y_minus, p_star, k, z, d, t]))
-        end
-        first_update ? push!(ipp.lambda_param_vec, lambda_param) : ipp.lambda_param_vec[end] = lambda_param
-
-        theta_E_energy_param = initialize_param("theta_E_energy_param", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(theta_E_energy_param, NaN)
-        for y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-            y_minus = Symbol(model_data.year(y) + diff)
-            theta_E_energy_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_energy_upper_bound_E_lower][y_minus, p_star, s, z, d, t]))
-        end
-        first_update ? push!(ipp.theta_E_energy_param_vec, theta_E_energy_param) : ipp.theta_E_energy_param_vec[end] = theta_E_energy_param
-
-        theta_E_discharge_param = initialize_param("theta_E_discharge_param", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(theta_E_discharge_param, NaN)
-        for y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-            y_minus = Symbol(model_data.year(y) + diff)
-            theta_E_discharge_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_discharge_upper_bound_E_lower][y_minus, p_star, s, z, d, t]))
-        end
-        first_update ? push!(ipp.theta_E_discharge_param_vec, theta_E_discharge_param) : ipp.theta_E_discharge_param_vec[end] = theta_E_discharge_param
-
-        theta_E_charge_param = initialize_param("theta_E_charge_param", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(theta_E_charge_param, NaN)
-        for y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-            y_minus = Symbol(model_data.year(y) + diff)
-            theta_E_charge_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_charge_upper_bound_E_lower][y_minus, p_star, s, z, d, t]))
-        end
-        first_update ? push!(ipp.theta_E_charge_param_vec, theta_E_charge_param) : ipp.theta_E_charge_param_vec[end] = theta_E_charge_param
-
-        pi_E_charge_param = initialize_param("pi_E_charge_param", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(pi_E_charge_param, NaN)
-        for y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t.elements[2:end]
-            y_minus = Symbol(model_data.year(y) + diff)
-            pi_E_charge_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_charge_energy_upper_bound_E_lower][y_minus, p_star, s, z, d, t]))
-        end
-        for y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in [model_data.index_t.elements[1]]
-            y_minus = Symbol(model_data.year(y) + diff)
-            pi_E_charge_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_charge_energy_upper_bound_E_0_lower][y_minus, p_star, s, z, d, t]))
-        end
-        first_update ? push!(ipp.pi_E_charge_param_vec, pi_E_charge_param) : ipp.pi_E_charge_param_vec[end] = pi_E_charge_param
-
-        kappa_E_param = initialize_param("kappa_E_param", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(kappa_E_param, NaN)
-        for y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-            y_minus = Symbol(model_data.year(y) + diff)
-            kappa_E_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_charge_discharge_upper_bound_E_lower][y_minus, p_star, s, z, d, t]))
-        end
-        first_update ? push!(ipp.kappa_E_param_vec, kappa_E_param) : ipp.kappa_E_param_vec[end] = kappa_E_param
-
-        theta_C_energy_param = initialize_param("theta_C_energy_param", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(theta_C_energy_param, NaN)
-        for y in model_data.index_y, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-            y_minus = Symbol(model_data.year(y) + diff)
-            theta_C_energy_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_energy_upper_bound_C_lower][y_minus, p_star, s, z, d, t]))
-        end
-        first_update ? push!(ipp.theta_C_energy_param_vec, theta_C_energy_param) : ipp.theta_C_energy_param_vec[end] = theta_C_energy_param
-
-        theta_C_discharge_param = initialize_param("theta_C_discharge_param", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(theta_C_discharge_param, NaN)
-        for y in model_data.index_y, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-            y_minus = Symbol(model_data.year(y) + diff)
-            theta_C_discharge_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_discharge_upper_bound_C_lower][y_minus, p_star, s, z, d, t]))
-        end
-        first_update ? push!(ipp.theta_C_discharge_param_vec, theta_C_discharge_param) : ipp.theta_C_discharge_param_vec[end] = theta_C_discharge_param
-
-        theta_C_charge_param = initialize_param("theta_C_charge_param", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(theta_C_charge_param, NaN)
-        for y in model_data.index_y, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-            y_minus = Symbol(model_data.year(y) + diff)
-            theta_C_charge_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_charge_upper_bound_C_lower][y_minus, p_star, s, z, d, t]))
-        end
-        first_update ? push!(ipp.theta_C_charge_param_vec, theta_C_charge_param) : ipp.theta_C_charge_param_vec[end] = theta_C_charge_param
-
-        pi_C_charge_param = initialize_param("pi_C_charge_param", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(pi_C_charge_param, NaN)
-        for y in model_data.index_y, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t.elements[2:end]
-            y_minus = Symbol(model_data.year(y) + diff)
-            pi_C_charge_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_charge_energy_upper_bound_C_lower][y_minus, p_star, s, z, d, t]))
-        end
-        for y in model_data.index_y, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in [model_data.index_t.elements[1]]
-            y_minus = Symbol(model_data.year(y) + diff)
-            pi_C_charge_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_charge_energy_upper_bound_C_0_lower][y_minus, p_star, s, z, d, t]))
-        end
-        first_update ? push!(ipp.pi_C_charge_param_vec, pi_C_charge_param) : ipp.pi_C_charge_param_vec[end] = pi_C_charge_param
-
-        kappa_C_param = initialize_param("kappa_C_param", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-        fill!(kappa_C_param, NaN)
-        for y in model_data.index_y, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-            y_minus = Symbol(model_data.year(y) + diff)
-            kappa_C_param(y, s, z, d, t, :) .= abs(dual.(MPPDCMER_lower[:Eq_primal_feasible_charge_discharge_upper_bound_C_lower][y_minus, p_star, s, z, d, t]))
-        end
-        first_update ? push!(ipp.kappa_C_param_vec, kappa_C_param) : ipp.kappa_C_param_vec[end] = kappa_C_param
-
-        first_update = false
+        year_shift = model_data.year(axes(lower[:y_E_bounds])[1][1]) - model_data.year(first(model_data.index_y))
+        duals = Dict(
+            term.name => lower_level_duals(lower, term, ipp, p_star, model_data, year_shift)
+            for term in MCCORMICK_TERMS
+        )
+        merge!(ipp.last_lower_duals, duals)
     else
         why = skip_lower ? "skipped" : "failed"
         @info("Lower-level problem $(why). Use previous McCormick bound parameters.")
-
-        eta_param = initialize_param(
-            "eta_param", deepcopy(model_data.index_y), 
-            ipp.index_k_existing, model_data.index_z, model_data.index_d, model_data.index_t
+        if isempty(ipp.last_lower_duals)
+            error("No lower-level duals to set the McCormick bounds with: the lower-level problem for IPP $(p_star) has not solved yet.")
+        end
+        duals = Dict(
+            term.name => shift_duals_to_current_years(ipp.last_lower_duals[term.name], term, ipp, model_data)
+            for term in MCCORMICK_TERMS
         )
-
-        for (i, y) in enumerate(model_data.index_y)
-            y_before = ipp.eta_param_vec[end].dims[1][i]
-
-            for k in ipp.index_k_existing
-                for z in model_data.index_z
-                    for d in model_data.index_d
-                        for t in model_data.index_t
-                            eta_param(y, k, z, d, t, :) .= ipp.eta_param_vec[end](y_before, k, z, d, t)
-                        end
-                    end
-                end
-            end
-        end
-
-        lambda_param = initialize_param("lambda_param", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z, model_data.index_d, model_data.index_t)
-
-        for (i, y) in enumerate(model_data.index_y)
-            y_before = ipp.eta_param_vec[end].dims[1][i]
-
-            for k in ipp.index_k_new
-                for z in model_data.index_z
-                    for d in model_data.index_d
-                        for t in model_data.index_t
-                            lambda_param(y, k, z, d, t, :) .= ipp.lambda_param_vec[end](y_before, k, z, d, t)
-                        end
-                    end
-                end
-            end
-        end
-
-        theta_E_energy_param = initialize_param("theta_E_energy_param", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-        theta_E_discharge_param = initialize_param("theta_E_discharge_param", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-        theta_E_charge_param = initialize_param("theta_E_charge_param", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-        pi_E_charge_param = initialize_param("pi_E_charge_param", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-        kappa_E_param = initialize_param("kappa_E_param", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-        
-        for (i, y) in enumerate(model_data.index_y)
-            y_before = ipp.eta_param_vec[end].dims[1][i]
-
-            for k in ipp.index_stor_existing
-                for z in model_data.index_z
-                    for d in model_data.index_d
-                        for t in model_data.index_t
-                            theta_E_energy_param(y, k, z, d, t, :) .= ipp.theta_E_energy_param_vec[end](y_before, k, z, d, t)
-                            theta_E_discharge_param(y, k, z, d, t, :) .= ipp.theta_E_discharge_param_vec[end](y_before, k, z, d, t)
-                            theta_E_charge_param(y, k, z, d, t, :) .= ipp.theta_E_charge_param_vec[end](y_before, k, z, d, t)
-                            pi_E_charge_param(y, k, z, d, t, :) .= ipp.pi_E_charge_param_vec[end](y_before, k, z, d, t)
-                            kappa_E_param(y, k, z, d, t, :) .= ipp.kappa_E_param_vec[end](y_before, k, z, d, t)
-                        end
-                    end
-                end
-            end
-        end
-
-        theta_C_energy_param = initialize_param("theta_C_energy_param", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-        theta_C_discharge_param = initialize_param("theta_C_discharge_param", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-        theta_C_charge_param = initialize_param("theta_C_charge_param", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-        pi_C_charge_param = initialize_param("pi_C_charge_param", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-        kappa_C_param = initialize_param("kappa_C_param", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-
-        for (i, y) in enumerate(model_data.index_y)
-            y_before = ipp.eta_param_vec[end].dims[1][i]
-
-            for k in ipp.index_stor_new
-                for z in model_data.index_z
-                    for d in model_data.index_d
-                        for t in model_data.index_t
-                            theta_C_energy_param(y, k, z, d, t, :) .= ipp.theta_C_energy_param_vec[end](y_before, k, z, d, t)
-                            theta_C_discharge_param(y, k, z, d, t, :) .= ipp.theta_C_discharge_param_vec[end](y_before, k, z, d, t)
-                            theta_C_charge_param(y, k, z, d, t, :) .= ipp.theta_C_charge_param_vec[end](y_before, k, z, d, t)
-                            pi_C_charge_param(y, k, z, d, t, :) .= ipp.pi_C_charge_param_vec[end](y_before, k, z, d, t)
-                            kappa_C_param(y, k, z, d, t, :) .= ipp.kappa_C_param_vec[end](y_before, k, z, d, t)
-                        end
-                    end
-                end
-            end
-        end
     end
 
     # a bigger bound_size makes the problem easier to solve, but also hurts the duality gap.
     @info("Calcuate McCormick Bounds using bound_size $(bound_size)")
-
-    U_if_zero = 100.0
-    L_if_zero = 0.0
-
-    eta_L = initialize_param("eta_L", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-    eta_U = initialize_param("eta_U", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-
-    for y in model_data.index_y
-        for k in ipp.index_k_existing
-            for z in model_data.index_z
-                for d in model_data.index_d
-                    for t in model_data.index_t
-                        eta_U(y, k, z, d, t, :) .= eta_param(y, k, z, d, t) == 0.0 ? U_if_zero : eta_param(y, k, z, d, t) * (1.0 + bound_size)
-                        eta_L(y, k, z, d, t, :) .= eta_param(y, k, z, d, t) == 0.0 ? L_if_zero : eta_param(y, k, z, d, t) * (1.0 - bound_size)
-                    end
-                end
-            end
-        end
-    end
-
-    lambda_L = initialize_param("lambda_L", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z, model_data.index_d, model_data.index_t)
-    lambda_U = initialize_param("lambda_U", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z, model_data.index_d, model_data.index_t)
-    
-    for y in model_data.index_y
-        for k in ipp.index_k_new
-            for z in model_data.index_z
-                for d in model_data.index_d
-                    for t in model_data.index_t
-                        lambda_U(y, k, z, d, t, :) .= lambda_param(y, k, z, d, t) == 0.0 ? U_if_zero : lambda_param(y, k, z, d, t) * (1.0 + bound_size)
-                        lambda_L(y, k, z, d, t, :) .= lambda_param(y, k, z, d, t) == 0.0 ? L_if_zero : lambda_param(y, k, z, d, t) * (1.0 - bound_size)
-                    end
-                end
-            end
-        end
-    end
-
-    theta_E_energy_L = initialize_param("theta_E_energy_L", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-    theta_E_energy_U = initialize_param("theta_E_energy_U", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-    theta_E_discharge_L = initialize_param("theta_E_discharge_L", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-    theta_E_discharge_U = initialize_param("theta_E_discharge_U", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-    theta_E_charge_L = initialize_param("theta_E_charge_L", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-    theta_E_charge_U = initialize_param("theta_E_charge_U", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-    pi_E_charge_L = initialize_param("pi_E_charge_L", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-    pi_E_charge_U = initialize_param("pi_E_charge_U", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-    kappa_E_L = initialize_param("kappa_E_L", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-    kappa_E_U = initialize_param("kappa_E_U", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t)
-
-    for y in model_data.index_y
-        for k in ipp.index_stor_existing
-            for z in model_data.index_z
-                for d in model_data.index_d
-                    for t in model_data.index_t
-                        theta_E_energy_U(y, k, z, d, t, :) .= theta_E_energy_param(y, k, z, d, t) == 0.0 ? U_if_zero : theta_E_energy_param(y, k, z, d, t) * (1.0 + bound_size)
-                        theta_E_energy_L(y, k, z, d, t, :) .= theta_E_energy_param(y, k, z, d, t) == 0.0 ? L_if_zero : theta_E_energy_param(y, k, z, d, t) * (1.0 - bound_size)
-                        theta_E_discharge_U(y, k, z, d, t, :) .= theta_E_discharge_param(y, k, z, d, t) == 0.0 ? U_if_zero : theta_E_discharge_param(y, k, z, d, t) * (1.0 + bound_size)
-                        theta_E_discharge_L(y, k, z, d, t, :) .= theta_E_discharge_param(y, k, z, d, t) == 0.0 ? L_if_zero : theta_E_discharge_param(y, k, z, d, t) * (1.0 - bound_size)
-                        theta_E_charge_U(y, k, z, d, t, :) .= theta_E_charge_param(y, k, z, d, t) == 0.0 ? U_if_zero : theta_E_charge_param(y, k, z, d, t) * (1.0 + bound_size)
-                        theta_E_charge_L(y, k, z, d, t, :) .= theta_E_charge_param(y, k, z, d, t) == 0.0 ? L_if_zero : theta_E_charge_param(y, k, z, d, t) * (1.0 - bound_size)
-                        pi_E_charge_U(y, k, z, d, t, :) .= pi_E_charge_param(y, k, z, d, t) == 0.0 ? U_if_zero : pi_E_charge_param(y, k, z, d, t) * (1.0 + bound_size)
-                        pi_E_charge_L(y, k, z, d, t, :) .= pi_E_charge_param(y, k, z, d, t) == 0.0 ? L_if_zero : pi_E_charge_param(y, k, z, d, t) * (1.0 - bound_size)
-                        kappa_E_U(y, k, z, d, t, :) .= kappa_E_param(y, k, z, d, t) == 0.0 ? U_if_zero : kappa_E_param(y, k, z, d, t) * (1.0 + bound_size)
-                        kappa_E_L(y, k, z, d, t, :) .= kappa_E_param(y, k, z, d, t) == 0.0 ? L_if_zero : kappa_E_param(y, k, z, d, t) * (1.0 - bound_size)
-                    end
-                end
-            end
-        end
-    end
-
-    theta_C_energy_L = initialize_param("theta_C_energy_L", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-    theta_C_energy_U = initialize_param("theta_C_energy_U", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-    theta_C_discharge_L = initialize_param("theta_C_discharge_L", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-    theta_C_discharge_U = initialize_param("theta_C_discharge_U", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-    theta_C_charge_L = initialize_param("theta_C_charge_L", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-    theta_C_charge_U = initialize_param("theta_C_charge_U", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-    pi_C_charge_L = initialize_param("pi_C_charge_L", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-    pi_C_charge_U = initialize_param("pi_C_charge_U", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-    kappa_C_L = initialize_param("kappa_C_L", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-    kappa_C_U = initialize_param("kappa_C_U", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t)
-
-    for y in model_data.index_y
-        for k in ipp.index_stor_new
-            for z in model_data.index_z
-                for d in model_data.index_d
-                    for t in model_data.index_t
-                        theta_C_energy_U(y, k, z, d, t, :) .= theta_C_energy_param(y, k, z, d, t) == 0.0 ? U_if_zero : theta_C_energy_param(y, k, z, d, t) * (1.0 + bound_size)
-                        theta_C_energy_L(y, k, z, d, t, :) .= theta_C_energy_param(y, k, z, d, t) == 0.0 ? L_if_zero : theta_C_energy_param(y, k, z, d, t) * (1.0 - bound_size)
-                        theta_C_discharge_U(y, k, z, d, t, :) .= theta_C_discharge_param(y, k, z, d, t) == 0.0 ? U_if_zero : theta_C_discharge_param(y, k, z, d, t) * (1.0 + bound_size)
-                        theta_C_discharge_L(y, k, z, d, t, :) .= theta_C_discharge_param(y, k, z, d, t) == 0.0 ? L_if_zero : theta_C_discharge_param(y, k, z, d, t) * (1.0 - bound_size)
-                        theta_C_charge_U(y, k, z, d, t, :) .= theta_C_charge_param(y, k, z, d, t) == 0.0 ? U_if_zero : theta_C_charge_param(y, k, z, d, t) * (1.0 + bound_size)
-                        theta_C_charge_L(y, k, z, d, t, :) .= theta_C_charge_param(y, k, z, d, t) == 0.0 ? L_if_zero : theta_C_charge_param(y, k, z, d, t) * (1.0 - bound_size)
-                        pi_C_charge_U(y, k, z, d, t, :) .= pi_C_charge_param(y, k, z, d, t) == 0.0 ? U_if_zero : pi_C_charge_param(y, k, z, d, t) * (1.0 + bound_size)
-                        pi_C_charge_L(y, k, z, d, t, :) .= pi_C_charge_param(y, k, z, d, t) == 0.0 ? L_if_zero : pi_C_charge_param(y, k, z, d, t) * (1.0 - bound_size)
-                        kappa_C_U(y, k, z, d, t, :) .= kappa_C_param(y, k, z, d, t) == 0.0 ? U_if_zero : kappa_C_param(y, k, z, d, t) * (1.0 + bound_size)
-                        kappa_C_L(y, k, z, d, t, :) .= kappa_C_param(y, k, z, d, t) == 0.0 ? L_if_zero : kappa_C_param(y, k, z, d, t) * (1.0 - bound_size)
-                    end
-                end
-            end
-        end
-    end
-
-    return McCormickBounds(
-        eta_L, eta_U,
-        lambda_L, lambda_U, 
-        theta_E_energy_L, theta_E_energy_U, 
-        theta_E_discharge_L, theta_E_discharge_U, 
-        theta_E_charge_L, theta_E_charge_U, 
-        pi_E_charge_L, pi_E_charge_U, 
-        kappa_E_L, kappa_E_U, 
-        theta_C_energy_L, theta_C_energy_U, 
-        theta_C_discharge_L, theta_C_discharge_U, 
-        theta_C_charge_L, theta_C_charge_U, 
-        pi_C_charge_L, pi_C_charge_U, 
-        kappa_C_L, kappa_C_U
-    ), first_update
+    return Dict(
+        term.name => dual_window(duals[term.name], term, ipp, model_data, bound_size)
+        for term in MCCORMICK_TERMS
+    )
 end
 function ipp_calc_duality_gap(
     WMDER_IPP, ipp, p_star, model_data, delta_t,
@@ -1067,7 +846,6 @@ function solve_agent_problem_ipp_cap(
     acceptable_duality_gap = settings.acceptable_duality_gap
     bound_adjust = settings.bound_adjust
 
-    first_update = true
     bound_size = settings.initial_bound_size
     lower_level_duality_gap = 1.0
     skip_lower = false
@@ -1101,7 +879,7 @@ function solve_agent_problem_ipp_cap(
 
     for iter in 1:max_iter
         @info "IPP Problem Iteration $(iteration_year) - $(iter)"
-        @info "" eta_param_vec_length=length(ipp.eta_param_vec) first_update bound_size lower_level_duality_gap skip_lower
+        @info "" bound_size lower_level_duality_gap skip_lower
 
         MPPDCMER_lower = nothing
         if !skip_lower
@@ -1183,9 +961,9 @@ function solve_agent_problem_ipp_cap(
             customers.rho_DG(h, :BTMStorage, z, d, t, :) .= customers.rho_DG_my(cust_year, h, :BTMStorage, z, d, t)
         end
 
-        mcbnds, first_update = get_mccormick_bounds(
-            MPPDCMER_lower, ipp, p_star, model_data, w_iter; 
-            bound_size=bound_size, first_update=first_update, skip_lower=skip_lower
+        mcbnds = get_mccormick_bounds(
+            MPPDCMER_lower, ipp, p_star, model_data;
+            bound_size = bound_size, skip_lower = skip_lower,
         )
 
         WMDER_IPP = ipp_cap_upper(

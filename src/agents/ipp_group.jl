@@ -308,19 +308,8 @@ mutable struct IPPGroup <: AbstractIPPGroup
 
     Max_Net_Load_my_dict::Dict
 
-    # McCormic bounds data
-    eta_param_vec::Vector{}
-    lambda_param_vec::Vector{}
-    theta_E_energy_param_vec::Vector{}
-    theta_E_discharge_param_vec::Vector{}
-    theta_E_charge_param_vec::Vector{}
-    pi_E_charge_param_vec::Vector{}
-    kappa_E_param_vec::Vector{}
-    theta_C_energy_param_vec::Vector{}
-    theta_C_discharge_param_vec::Vector{}
-    theta_C_charge_param_vec::Vector{}
-    pi_C_charge_param_vec::Vector{}
-    kappa_C_param_vec::Vector{}
+    "Absolute values of the lower-level duals of the last successful lower-level solve, by McCormick term name (see `MCCORMICK_TERMS`)"
+    last_lower_duals::Dict{Symbol, ParamArray}
 
     # duality gap
     lower_level_duality_gap::ParamArray
@@ -887,7 +876,7 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
             model_data.index_y
         ),
         Dict(),
-        [], [], [], [], [], [], [], [], [], [], [], [], 
+        Dict{Symbol, ParamArray}(),
         initialize_param("lower_level_duality_gap", model_data.index_y, value = 100.0),
     )
 end
