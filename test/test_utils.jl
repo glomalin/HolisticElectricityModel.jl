@@ -101,3 +101,16 @@ end
         @test occursin("vals.csv", sprint(showerror, err.value))
     end
 end
+
+@testset "configure_logging writes each message to the file right away" begin
+    path = joinpath(mktempdir(), "run.log")
+    old_logger = global_logger()
+    logger = HEM.configure_logging(filename = path)
+    try
+        @info "first message"
+        @test occursin("first message", read(path, String))
+    finally
+        close(logger)
+        global_logger(old_logger)
+    end
+end
