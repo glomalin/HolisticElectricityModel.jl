@@ -89,6 +89,7 @@ IPPGroup:
   #   bound_adjust: 0.5
   #   max_bound_size: 0.9
   #   max_build: 500.0
+  #   check_lower_dual: false
 
 # ------------------------------------------------------------------------------
 # Customer options

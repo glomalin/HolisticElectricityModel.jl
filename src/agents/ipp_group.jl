@@ -43,6 +43,8 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
     max_bound_size::Float64 = 0.9
     "Upper bound (MW) on the cumulative new capacity, per technology and zone, that the IPP being optimized can build over the look-ahead window."
     max_build::Float64 = 500.0
+    "Also solve the hand-written dual of each lower-level problem and warn if its objective differs from the lower level's. A check of the dual algebra that the upper level's dual-feasibility constraints repeat; it costs a second lower-level solve."
+    check_lower_dual::Bool = false
 end
 
 config_checks(::Type{MPPDCSettings}) = (

@@ -810,6 +810,104 @@ function optimize_mppdc_model!(model, description, timer_label)
     return model
 end
 
+"""
+Set the DER aggregator's storage and PV capacity (held by IPP `ipp1`) to their values in
+`dera_year`, and customers' BTM storage availability to its value in `cust_year`.
+"""
+function set_der_capacity_years!(ipp, customers, der_aggregator, model_data, dera_year, cust_year)
+    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
+    for z in model_data.index_z
+        # simply assign DERAggregator to a random ipp (ipp1)
+        ipp.x_stor_E_my(:ipp1, z, Symbol("der_aggregator"), :) .= sum(
+            der_aggregator.dera_stor_my(dera_year, z, h) for h in z_to_h_dict[z]
+        )
+        ipp.x_E_my(:ipp1, z, Symbol("dera_pv"), :) .= sum(
+            der_aggregator.dera_pv_my(dera_year, z, h) for h in z_to_h_dict[z]
+        )
+    end
+
+    # TODO: Only update in customers
+    for (z,h) in model_data.index_z_h_map, d in model_data.index_d, t in model_data.index_t
+        customers.rho_DG(h, :BTMStorage, z, d, t, :) .= customers.rho_DG_my(cust_year, h, :BTMStorage, z, d, t)
+    end
+    return
+end
+
+"""
+Build and solve the lower-level problem. If it doesn't solve to optimality, build and solve it
+again with the presolve solver settings. The model is added to `jump_model`.
+
+Returns the model and the solver settings of its last solve.
+"""
+function solve_lower_level!(
+    jump_model, ipp, ipp_opts, model_data, delta_t, window_length,
+    customers, der_aggregator, green_developer,
+)
+    function build_and_solve(solver)
+        lower = ipp_cap_lower(
+            ipp, ipp_opts, model_data, delta_t, window_length,
+            customers, der_aggregator, green_developer, solver
+        )
+        return optimize_mppdc_model!(
+            lower, "MPPDC lower level primal",
+            "optimize! MPPDC McCormic Envelope Relaxation lower level primal",
+        )
+    end
+
+    solver = ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower"]
+    lower = build_and_solve(solver)
+    push!(jump_model, lower)
+    if termination_status(lower) != OPTIMAL
+        @info "Lower-level problem terminated as $(termination_status(lower)). " *
+              "Retrying with the presolve solver settings."
+        solver = ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower_presolve"]
+        lower = build_and_solve(solver)
+        jump_model[end] = lower
+    end
+    return lower, solver
+end
+
+"Relative difference above which `check_lower_level_dual` warns."
+const LOWER_DUAL_CHECK_TOL = 1e-6
+
+"""
+Build and solve the hand-written dual of the lower-level problem (`ipp_cap_lower_dual`) and
+compare its objective with the solved lower level's. By strong duality they are equal; a
+difference means the dual's algebra, which the upper level's dual-feasibility constraints
+repeat, doesn't match the lower level. Warns if the relative difference is above
+`LOWER_DUAL_CHECK_TOL` or either problem didn't solve.
+"""
+function check_lower_level_dual(
+    lower, solver, ipp, ipp_opts, model_data, delta_t, window_length,
+    customers, der_aggregator, green_developer,
+)
+    lower_dual = ipp_cap_lower_dual(
+        ipp, ipp_opts, model_data, delta_t, window_length,
+        customers, der_aggregator, green_developer, solver
+    )
+    optimize_mppdc_model!(
+        lower_dual, "MPPDC lower level dual",
+        "optimize! MPPDC McCormic Envelope Relaxation lower level dual problem",
+    )
+    statuses = termination_status.((lower, lower_dual))
+    if !all(==(OPTIMAL), statuses)
+        @warn "Lower-level dual check skipped: the lower level terminated as $(statuses[1]) " *
+              "and its dual as $(statuses[2])."
+        return
+    end
+    primal_objective = objective_value(lower)
+    dual_objective = objective_value(lower_dual)
+    difference = abs(primal_objective - dual_objective) / max(abs(primal_objective), 1.0)
+    message = "Lower-level dual check: primal objective $(primal_objective), dual objective " *
+              "$(dual_objective), relative difference $(difference)."
+    if difference > LOWER_DUAL_CHECK_TOL
+        @warn message
+    else
+        @info message
+    end
+    return
+end
+
 function solve_agent_problem_ipp_cap(
     ipp::IPPGroup,
     ipp_opts::IPPOptions{MPPDCMERTransStorage},
@@ -853,29 +951,13 @@ function solve_agent_problem_ipp_cap(
     upper_level_ever_solved = false
     lower_level_conflict_reported = false
 
-    cust_year = customers.current_year
-    dera_year = der_aggregator.current_year
-
-    cust_pre_year = customers.previous_year
-    dera_pre_year = der_aggregator.previous_year
-
-    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
-
+    # The first lower-level solve uses the previous year's DER capacities; the upper level, and
+    # any later lower-level solves, use the current year's.
     # TODO: Only update here on first year? Or find a better place to initialize?
-    for z in model_data.index_z
-        # simply assign DERAggregator to a random ipp (ipp1)
-        ipp.x_stor_E_my(:ipp1, z, Symbol("der_aggregator"), :) .= sum(
-            der_aggregator.dera_stor_my(dera_pre_year, z, h) for h in z_to_h_dict[z]
-        )
-        ipp.x_E_my(:ipp1, z, Symbol("dera_pv"), :) .= sum(
-            der_aggregator.dera_pv_my(dera_pre_year, z, h) for h in z_to_h_dict[z]
-        )
-    end
-
-    # TODO: Only update in customers
-    for (z,h) in model_data.index_z_h_map, d in model_data.index_d, t in model_data.index_t
-        customers.rho_DG(h, :BTMStorage, z, d, t, :) .= customers.rho_DG_my(cust_pre_year, h, :BTMStorage, z, d, t)
-    end
+    set_der_capacity_years!(
+        ipp, customers, der_aggregator, model_data,
+        der_aggregator.previous_year, customers.previous_year,
+    )
 
     for iter in 1:max_iter
         @info "IPP Problem Iteration $(iteration_year) - $(iter)"
@@ -883,83 +965,39 @@ function solve_agent_problem_ipp_cap(
 
         MPPDCMER_lower = nothing
         if !skip_lower
-            lower_level_solver = []
-            push!(lower_level_solver, ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower"])
-            solver = lower_level_solver[1]
-            MPPDCMER_lower = ipp_cap_lower(
-                ipp, ipp_opts, model_data, delta_t, window_length,
-                customers, der_aggregator, green_developer, solver
+            MPPDCMER_lower, lower_solver = solve_lower_level!(
+                jump_model, ipp, ipp_opts, model_data, delta_t, window_length,
+                customers, der_aggregator, green_developer,
             )
-            optimize_mppdc_model!(
-                MPPDCMER_lower, "MPPDC lower level primal",
-                "optimize! MPPDC McCormic Envelope Relaxation lower level primal",
-            )
-            push!(jump_model, MPPDCMER_lower)
             if termination_status(MPPDCMER_lower) != OPTIMAL
-                @info "Lower-level problem terminated as $(termination_status(MPPDCMER_lower)). " *
-                      "Retrying with the presolve solver settings."
-                lower_level_solver[1] = ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower_presolve"]
-                solver = lower_level_solver[1]
-                MPPDCMER_lower = ipp_cap_lower(
-                    ipp, ipp_opts, model_data, delta_t, window_length,
-                    customers, der_aggregator, green_developer, solver
-                )
-                optimize_mppdc_model!(
-                    MPPDCMER_lower, "MPPDC lower level primal",
-                    "optimize! MPPDC McCormic Envelope Relaxation lower level primal",
-                )
-                jump_model[end] = MPPDCMER_lower
-                if termination_status(MPPDCMER_lower) != OPTIMAL
-                    @warn "Lower-level problem for $(p_star) in $(iteration_year) terminated as " *
-                          "$(termination_status(MPPDCMER_lower)) with both solver settings " *
-                          "(primal status $(primal_status(MPPDCMER_lower)))."
-                    # The lower level dispatches fixed capacities with no unserved-energy slack,
-                    # so an IIS here can show a capacity shortfall. Computing an IIS can be slow,
-                    # so only the first failure for this IPP and year is reported.
-                    if !lower_level_conflict_reported &&
-                       termination_status(MPPDCMER_lower) in (INFEASIBLE, INFEASIBLE_OR_UNBOUNDED)
-                        lower_level_conflict_reported = true
-                        report_conflict(
-                            MPPDCMER_lower,
-                            joinpath(export_file_path, "iis_ipp_lower_$(p_star)_$(iteration_year).txt"),
-                            "the lower-level model for IPP $(p_star) in $(iteration_year)",
-                        )
-                    end
+                @warn "Lower-level problem for $(p_star) in $(iteration_year) terminated as " *
+                      "$(termination_status(MPPDCMER_lower)) with both solver settings " *
+                      "(primal status $(primal_status(MPPDCMER_lower)))."
+                # The lower level dispatches fixed capacities with no unserved-energy slack,
+                # so an IIS here can show a capacity shortfall. Computing an IIS can be slow,
+                # so only the first failure for this IPP and year is reported.
+                if !lower_level_conflict_reported &&
+                   termination_status(MPPDCMER_lower) in (INFEASIBLE, INFEASIBLE_OR_UNBOUNDED)
+                    lower_level_conflict_reported = true
+                    report_conflict(
+                        MPPDCMER_lower,
+                        joinpath(export_file_path, "iis_ipp_lower_$(p_star)_$(iteration_year).txt"),
+                        "the lower-level model for IPP $(p_star) in $(iteration_year)",
+                    )
                 end
             end
-
-            # TEMPORARY CODE FOR TESTING
-            # objective_value(MPPDCMER_lower) # calling this errors the program if the optimization failed
-            # dual_model = dualize(MPPDCMER_lower; dual_names = DualNames("dual", ""))
-            # f = open("lower_level_dual.txt","w"); print(f, dual_model); close(f)
-
-            ############ lower-level dual problem ############
-            solver = lower_level_solver[1]
-            MPPDCMER_lower_dual = ipp_cap_lower_dual(
-                ipp, ipp_opts, model_data, delta_t, window_length,
-                customers, der_aggregator, green_developer, solver
-            )
-            optimize_mppdc_model!(
-                MPPDCMER_lower_dual, "MPPDC lower level dual",
-                "optimize! MPPDC McCormic Envelope Relaxation lower level dual problem",
-            )
-            # jump_model[end] = MPPDCMER_lower_dual
+            if settings.check_lower_dual
+                check_lower_level_dual(
+                    MPPDCMER_lower, lower_solver, ipp, ipp_opts, model_data, delta_t, window_length,
+                    customers, der_aggregator, green_developer,
+                )
+            end
         end
 
-        # TEMPORARY CODE FOR TESTING
-        # objective_value(MPPDCMER_lower_dual) # calling this errors the program if the optimization failed
-        # f = open("lower_level_dual_my_version.txt","w"); print(f, MPPDCMER_lower_dual); close(f)
-        # abs.(value.(miu_lower).data) .- abs.(dual.(Eq_primal_feasible_supplydemandbalance_lower).data)
-
-        for z in model_data.index_z
-            # simply assign DERAggregator to a random ipp (ipp1)
-            ipp.x_stor_E_my(:ipp1, z, Symbol("der_aggregator"), :) .= sum(der_aggregator.dera_stor_my(dera_year, z, h) for h in z_to_h_dict[z])
-            ipp.x_E_my(:ipp1, z, Symbol("dera_pv"), :) .= sum(der_aggregator.dera_pv_my(dera_year, z, h) for h in z_to_h_dict[z])
-        end
-    
-        for (z,h) in model_data.index_z_h_map, d in model_data.index_d, t in model_data.index_t
-            customers.rho_DG(h, :BTMStorage, z, d, t, :) .= customers.rho_DG_my(cust_year, h, :BTMStorage, z, d, t)
-        end
+        set_der_capacity_years!(
+            ipp, customers, der_aggregator, model_data,
+            der_aggregator.current_year, customers.current_year,
+        )
 
         mcbnds = get_mccormick_bounds(
             MPPDCMER_lower, ipp, p_star, model_data;
