@@ -78,7 +78,7 @@ Regulator:
 
 IPPGroup:
   # CHOOSE ONE
-  ipp_algorithm: "MPPDCMERTransStorage" # "LagrangeDecomposition", "MPPDCMER", "MIQP"
+  ipp_algorithm: "MPPDCMERTransStorage" # the only algorithm
   # OPTIONAL: settings for the MPPDC iteration (MPPDCMERTransStorage), shown with their defaults.
   # Any setting left out keeps its default.
   # mppdc:

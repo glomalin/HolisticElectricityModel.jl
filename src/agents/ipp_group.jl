@@ -2,9 +2,6 @@
 
 # declare customer decision
 abstract type IPPAlgorithm end
-struct LagrangeDecomposition <: IPPAlgorithm end
-struct MIQP <: IPPAlgorithm end
-struct MPPDCMER <: IPPAlgorithm end
 struct MPPDCMERTransStorage <: IPPAlgorithm end
 
 abstract type AbstractIPPOptions <: AgentOptions end
@@ -12,10 +9,7 @@ abstract type AbstractIPPOptions <: AgentOptions end
 # Config section for IPPOptions, and the names accepted for each algorithm
 
 const IPP_ALGORITHM_MAP = Dict(
-    "LagrangeDecomposition" => LagrangeDecomposition(),
     "MPPDCMERTransStorage" => MPPDCMERTransStorage(),
-    "MPPDCMER" => MPPDCMER(),
-    "MIQP" => MIQP(),
 )
 
 """
@@ -94,24 +88,19 @@ end
 Construct IPPOptions with solvers defined as MOI.OptimizerWithAttributes instances or
 HEMSolver instances. `mppdc` holds the MPPDC iteration settings (see [`MPPDCSettings`](@ref)).
 
-Review the functions that call `get_new_jump_model` for Dict key requirements.
+`MPPDCMERTransStorage` needs the keys `solve_agent_problem_ipp_mppdc` (upper level),
+`solve_agent_problem_ipp_mppdc_mccormic_lower` and
+`solve_agent_problem_ipp_mppdc_mccormic_lower_presolve` (lower level, and its retry).
 
 # Examples
 ```julia
 julia> ipp_opts = IPPOptions(
-    LagrangeDecomposition(),
+    MPPDCMERTransStorage(),
     Dict(
-        "Lagrange_Sub_Investment_Retirement_Cap" => JuMP.optimizer_with_attributes(
-            Ipopt.Optimizer,
-            "print_level" => 0,
-        ),
-        "Lagrange_Sub_Dispatch_Cap" => JuMP.optimizer_with_attributes(
-            Xpress.Optimizer,
-        ),
-        "Lagrange_Feasible_Cap" => JuMP.optimizer_with_attributes(
-            Xpress.Optimizer,
-        )
-    )
+        "solve_agent_problem_ipp_mppdc" => JuMP.optimizer_with_attributes(Gurobi.Optimizer),
+        "solve_agent_problem_ipp_mppdc_mccormic_lower" => JuMP.optimizer_with_attributes(Gurobi.Optimizer),
+        "solve_agent_problem_ipp_mppdc_mccormic_lower_presolve" => JuMP.optimizer_with_attributes(Gurobi.Optimizer),
+    ),
 )
 ```
 """
@@ -136,7 +125,6 @@ end
 "`IPPOptions` for the `IPPGroup` section of a run config, using `solver` (e.g. `:Gurobi`)."
 function IPPOptions(c::IPPGroupConfig, solver::Symbol)
     ipp_solvers = Dict()
-    addsolvers_ipp!(ipp_solvers, :Ipopt)
     addsolvers_ipp!(ipp_solvers, solver)
     return IPPOptions(IPP_ALGORITHM_MAP[c.ipp_algorithm], ipp_solvers; mppdc = c.mppdc)
 end
