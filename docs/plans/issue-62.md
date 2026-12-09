@@ -1,0 +1,75 @@
+# Plan: issue #62, WM MPPDC infeasibility
+
+Status as of 2026-12-09. Work goes through the integration branch `eh/issue-62-develop`: each step is its own PR into it, and one final PR from it into `main` closes #62.
+
+## The problem
+
+In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve_agent_problem_ipp_cap` (`src/agents/ipp_group.jl`) can end `INFEASIBLE_OR_UNBOUNDED` in every iteration of a year. Before #68, the run then crashed in the IIS-reporting code, and the IIS went to the current working directory. Known failing cases on the MARKET-2.5 data (`20261203-county_ba_6_base_2020_future_16_ipps_1`, one IPP):
+
+- scenario-1 (`ExcessRetailRate`, `NullUseCase` supply choice): fails in 2028;
+- scenario-3 (the same with `SupplyChoice`): fails in 2027.
+
+## Steps
+
+| Step | PR | Status |
+|---|---|---|
+| Run configuration defined once in `src`, with Configurations.jl | #69 | merged; integration test passed |
+| 1. Fix the failure path, add diagnostics and MPPDC settings | #68 | in review |
+| 2. Behavior-preserving refactor of `ipp_group.jl` | not started | needs a WM regression baseline first |
+| 3. Robustness: make the failing years solve | not started | diagnosis under way (below) |
+| Best duality gap shared across IPPs and equilibrium iterations | #71 | issue; changes results, so its own PR |
+| Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
+
+### Step 1 (#68): failure path, diagnostics, settings
+
+- A clean `error` when the best gap is above the acceptable gap, instead of the crash.
+- IISes go to the run's output directory: `iis_ipp_<ipp>_<year>.txt` for the upper level and `iis_ipp_lower_<ipp>_<year>.txt` for the lower level. A summary by constraint family is logged.
+- Log messages say whether a gap was within the preferred or only the acceptable gap, and log solver statuses.
+- `MPPDCSettings` (the `IPPGroup.mppdc` config section): `max_iter`, the preferred and acceptable gaps, the McCormick bound size settings, and `max_build`. The defaults are the previous hard-coded values.
+- An error, instead of silently clamping, when cumulative retirements exceed existing capacity.
+
+### Step 2: behavior-preserving refactor of `ipp_group.jl`
+
+`ipp_group.jl` is about 5,800 lines, and `ipp_cap_upper` alone is about 2,700. The goal is code that is easier to read and diagnose, with no change in results.
+
+- **Regression baseline first.** No test covers WM/MPPDC; the driver test covers VIU only. Run a short WM config and save its outputs and per-iteration duality gaps, then compare after every refactor step. HEMIntegratedTesting.jl can run this comparison.
+- **2a:**
+  - Split into three files: the agent and its options (`ipp_group.jl`), the model builders (`ipp_group_mppdc_model.jl`) and the iteration loop with its diagnostics (`ipp_group_mppdc_solve.jl`).
+  - One table of the McCormick terms drives dual extraction, bound windows and envelope constraints. Today they are written out four times.
+  - A small struct for the iteration state.
+  - Remove dead code: the unused lower-level dual solve, and the algorithms whose solve methods were deleted (`LagrangeDecomposition`, `MIQP`, `MPPDCMER`).
+- **2b:**
+  - Named `@expression`s for cumulative capacity, instead of the same sum written out about 90 times.
+  - One builder for the dispatch constraints the lower and upper levels share.
+  - Split `ipp_cap_upper` into named parts.
+
+**To coordinate:** other planned work also aims at more readable models and better iteration structure. Step 2 should be aligned with it, or folded into it, before it starts.
+
+### Step 3: robustness
+
+Step 1 is what made this diagnosis possible. First results from the four runs on #68's branch, 2026-12-09:
+
+**Raising `max_build` from 500 to 5000 made both scenarios fail earlier, in 2023.** The upper-level IIS is the same for both: 13 constraints.
+- Six pairs of McCormick envelope constraints. In each pair, the capacity bound cancels and leaves "dual ≤ its upper McCormick bound". So `max_build` itself isn't the cause; raising it changed the earlier years' solutions, and so the 2023 state.
+- The upper bounds are 100 for `lambda`, `theta_C_charge` and `pi_C_charge`. 100 is the hard-coded `U_if_zero` in `get_mccormick_bounds`: the window used when the lower-level dual was exactly 0.
+- The dual-feasibility constraints for new `upv` and `battery_2` at `p131` need `lambda ≥ ~815`.
+
+Duals of new-build technologies with no capacity in the lower level are often degenerate, and then come out as 0. The fixed `[0, 100]` window is too tight for this data.
+
+**Scenario-3 with `max_build = 500`: the lower level is infeasible in 2027.** Its IIS is a genuine supply shortfall: no dispatch of the fixed capacities meets load on day 108, hours 12–16, across p129–p134, with storage and transmission limits included. The lower level has no unserved-energy slack, so it can't solve, and the iteration goes on with stale duals.
+
+The scenario-1 run with `max_build = 500` is still going.
+
+Changes to consider, in order:
+
+1. **Replace `U_if_zero = 100`** with a bound based on the data, e.g. on the largest cost coefficient in the dual-feasibility constraints, or on a value of lost load. Also give the relative windows `[p(1−b), p(1+b)]` an absolute floor, so a small nonzero dual doesn't get a near-zero window.
+2. **Handle a lower level that can't meet load:** add unserved energy at a value of lost load, or report the shortfall and stop.
+3. When the upper level stays infeasible, reset to wide bounds instead of reusing stale ones.
+4. Gurobi `NumericFocus` and scaling settings for the MPPDC solves; coefficients reached about 1e15 in #62.
+5. Only if needed: bound the duals using the lower-level dual problem, e.g. an interior (barrier) solution, or optimization-based bound tightening.
+
+Then rerun the failing scenarios, and decide on `max_build`: per technology and zone from the data, or a slack.
+
+## Archive
+
+Branch `ng/mppdc` (an early single-zone MPPDC) was archived as the tag `archive/ng-mppdc` and deleted. Its only unique content is commented-out MIQP complementarity variants (Big-M and SOS1). They could serve as an exact cross-check of the McCormick relaxation on a small case.
