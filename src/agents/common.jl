@@ -34,6 +34,55 @@ struct HEMOptions{
     der_aggregation_use_case::W
 end
 
+# Config section for HEMOptions, and the names accepted for each choice
+
+const MARKET_STRUCTURE_MAP = Dict(
+    "WM" => WM(),
+    "VIU" => VIU(),
+    "LocalDistributionAndDER" => LocalDistributionAndDER(),
+)
+
+const NULL_USE_CASE_NAME = "NullUseCase"
+
+const DER_USE_CASE_MAP = Dict("DERAdoption" => DERAdoption(), NULL_USE_CASE_NAME => NullUseCase())
+
+const SUPPLY_CHOICE_USE_CASE_MAP =
+    Dict("SupplyChoice" => SupplyChoice(), NULL_USE_CASE_NAME => NullUseCase())
+
+const DER_AGGREGATION_USE_CASE_MAP =
+    Dict("DERAggregation" => DERAggregation(), NULL_USE_CASE_NAME => NullUseCase())
+
+"""
+Model-wide choices: market structure and which use cases are modeled.
+"""
+@option struct HEMOptionsConfig
+    "Market structure: `WM` (wholesale market), `VIU` (vertically integrated utility) or `LocalDistributionAndDER`."
+    market_structure::String
+    "Whether customers' DER adoption is modeled."
+    der_use_case::String
+    "Whether customers' supply choice is modeled."
+    supply_choice_use_case::String
+    "Whether DER aggregators are modeled."
+    der_aggregation_use_case::String
+end
+
+config_checks(::Type{HEMOptionsConfig}) = (
+    market_structure = OneOf(MARKET_STRUCTURE_MAP),
+    der_use_case = OneOf(DER_USE_CASE_MAP),
+    supply_choice_use_case = OneOf(SUPPLY_CHOICE_USE_CASE_MAP),
+    der_aggregation_use_case = OneOf(DER_AGGREGATION_USE_CASE_MAP),
+)
+
+"`HEMOptions` for the `HEMOptions` section of a run config."
+function HEMOptions(c::HEMOptionsConfig)
+    return HEMOptions(
+        MARKET_STRUCTURE_MAP[c.market_structure],
+        DER_USE_CASE_MAP[c.der_use_case],
+        SUPPLY_CHOICE_USE_CASE_MAP[c.supply_choice_use_case],
+        DER_AGGREGATION_USE_CASE_MAP[c.der_aggregation_use_case],
+    )
+end
+
 function get_file_prefix(options::HEMOptions)
     parts = ["$(typeof(options.market_structure))"]
     if !(options.der_aggregation_use_case isa NullUseCase)

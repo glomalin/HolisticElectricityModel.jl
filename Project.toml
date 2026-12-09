@@ -1,12 +1,13 @@
 name = "HolisticElectricityModel"
 uuid = "02f1d289-301b-46a9-893d-51a2c7ce54b6"
-authors = ["Elaine Hale <elaine.hale@nrel.gov>"]
 version = "0.1.0"
+authors = ["Elaine Hale <elaine.hale@nrel.gov>"]
 
 [deps]
 Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
 AxisKeys = "94b1ba4f-4ee9-5380-92f1-94cde586c3c5"
 CSV = "336ed68f-0bac-5ca0-87d4-7b16caf5d00b"
+Configurations = "5218b696-f38b-4ac9-8b61-a12ec717816d"
 DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
 DataStructures = "864edb3b-99cc-5e75-8d2d-829cb0a9cfe8"
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
@@ -32,6 +33,7 @@ YAML = "ddb6d928-2868-570f-bddf-ab3f9cf99eb6"
 [compat]
 AxisKeys = "~0.2"
 CSV = "~0.10"
+Configurations = "0.17.8"
 DataFrames = "1"
 DataStructures = "~0.18"
 Dates = "1"
@@ -44,9 +46,9 @@ Lazy = "~0.15"
 LibGit2 = "1"
 QuadGK = "~2.11"
 SHA = "0.7"
-Tables = "~1.12"
 Statistics = "1"
 TableTransforms = "1"
+Tables = "~1.12"
 TimerOutputs = "~0.5"
 XLSX = "~0.10"
 YAML = "^0.4"

@@ -9,6 +9,24 @@ struct CompeteDERConfigs <: PVAdoptionType end
 
 abstract type AbstractCustomerOptions <: AgentOptions end
 
+# Config section for CustomerOptions, and the names accepted for each choice
+
+const PV_ADOPTION_TYPE_MAP = Dict(
+    "StandalonePVOnly" => StandalonePVOnly(),
+    "SolarPlusStorageOnly" => SolarPlusStorageOnly(),
+    "CompeteDERConfigs" => CompeteDERConfigs(),
+)
+
+"""
+Customer options.
+"""
+@option struct CustomerGroupConfig
+    "Which DER configurations customers can adopt."
+    pv_adoption_type::String
+end
+
+config_checks(::Type{CustomerGroupConfig}) = (pv_adoption_type = OneOf(PV_ADOPTION_TYPE_MAP),)
+
 struct CustomerOptions{T <: PVAdoptionType} <: AbstractCustomerOptions
     pv_adoption_type::T
 
@@ -22,6 +40,10 @@ end
 function CustomerOptions(pv_adoption_type::PVAdoptionType, attributes::MOI.OptimizerWithAttributes)
     return CustomerOptions(pv_adoption_type, AnySolver(attributes))
 end
+
+"`CustomerOptions` for the `CustomerGroup` section of a run config, using `solver` (e.g. `:Gurobi`)."
+CustomerOptions(c::CustomerGroupConfig, solver::Symbol) =
+    CustomerOptions(PV_ADOPTION_TYPE_MAP[c.pv_adoption_type], solver_attributes(solver))
 
 
 mutable struct PVAdoptionModel

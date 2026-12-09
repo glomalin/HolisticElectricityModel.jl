@@ -7,9 +7,16 @@ if haskey(ENV, "GITHUB_ACTIONS")
     ENV["JULIA_DEBUG"] = "Documenter"
 end
 
+# The configuration reference is generated from the config section types in src/config.jl.
+write(
+    joinpath(@__DIR__, "src", "configuration.md"),
+    HolisticElectricityModel.config_reference_markdown(),
+)
+
 pages = OrderedDict(
         "Welcome Page" => "index.md",
         "Quick Start Guide" => "quickstartguide.md",
+        "Configuration Reference" => "configuration.md",
         "Developer Guide" => Any[
             "dev_guide/logging.md",
             "dev_guide/inputs.md"

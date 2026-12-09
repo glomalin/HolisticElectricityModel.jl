@@ -9,6 +9,25 @@ struct MPPDCMERTransStorage <: IPPAlgorithm end
 
 abstract type AbstractIPPOptions <: AgentOptions end
 
+# Config section for IPPOptions, and the names accepted for each algorithm
+
+const IPP_ALGORITHM_MAP = Dict(
+    "LagrangeDecomposition" => LagrangeDecomposition(),
+    "MPPDCMERTransStorage" => MPPDCMERTransStorage(),
+    "MPPDCMER" => MPPDCMER(),
+    "MIQP" => MIQP(),
+)
+
+"""
+Independent power producer (IPP) options.
+"""
+@option struct IPPGroupConfig
+    "Algorithm for the IPPs' capacity expansion problem."
+    ipp_algorithm::String
+end
+
+config_checks(::Type{IPPGroupConfig}) = (ipp_algorithm = OneOf(IPP_ALGORITHM_MAP),)
+
 struct IPPOptions{T <: IPPAlgorithm} <: AbstractIPPOptions
     ipp_algorithm::T
     solvers::Dict{String, <:HEMSolver}
@@ -50,6 +69,14 @@ function IPPOptions(algorithm::IPPAlgorithm, solvers::Dict)
     end
 
     return IPPOptions(algorithm, hem_solvers)
+end
+
+"`IPPOptions` for the `IPPGroup` section of a run config, using `solver` (e.g. `:Gurobi`)."
+function IPPOptions(c::IPPGroupConfig, solver::Symbol)
+    ipp_solvers = Dict()
+    addsolvers_ipp!(ipp_solvers, :Ipopt)
+    addsolvers_ipp!(ipp_solvers, solver)
+    return IPPOptions(IPP_ALGORITHM_MAP[c.ipp_algorithm], ipp_solvers)
 end
 
 abstract type AbstractIPPGroup <: AgentGroup end
