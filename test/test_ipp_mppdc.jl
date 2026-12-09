@@ -74,6 +74,17 @@ end
     @test occursin("too_big", read(path, String))
     @test occursin("1 × too_big", summary)
     @test !occursin("unrelated", summary)
+
+    # the whole IIS is written, however large: here 3 constraints and 150 bounds
+    model = Model(HiGHS.Optimizer)
+    set_silent(model)
+    @variable(model, x[1:150] >= 0)
+    @constraint(model, [i = 1:2], x[i] >= 1)
+    @constraint(model, sum(x) <= 1)
+    optimize!(model)
+    written, summary = HEM.write_conflict_report(model, path)
+    n = sum(parse(Int, m[1]) for m in eachmatch(r"  (\d+) ×", summary))
+    @test countlines(path) == n > 100
 end
 
 @testset "check_mppdc_result" begin

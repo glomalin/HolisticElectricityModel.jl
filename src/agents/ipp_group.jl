@@ -5549,8 +5549,11 @@ function write_conflict_report(model::JuMP.Model, path::AbstractString)
     end
 
     iis_model, _ = copy_conflict(model)
+    # One constraint per line. print(iis_model) would skip all but 100 constraints of a large IIS.
     open(path, "w") do io
-        print(io, iis_model)
+        for c in all_constraints(iis_model; include_variable_in_set_constraints = true)
+            println(io, c)
+        end
     end
     return true, summarize_conflict(iis_model)
 end
