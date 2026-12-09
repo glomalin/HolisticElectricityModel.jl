@@ -1,6 +1,6 @@
 # Plan: issue #62, WM MPPDC infeasibility
 
-Status as of 2026-12-09. Work goes through the integration branch `eh/issue-62-develop`: each step is its own PR into it, and one final PR from it into `main` closes #62.
+Status as of 2026-12-09 (evening). Work goes through the integration branch `eh/issue-62-develop`: each step is its own PR into it, and one final PR from it into `main` closes #62.
 
 ## The problem
 
@@ -14,10 +14,11 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Step | PR | Status |
 |---|---|---|
 | Run configuration defined once in `src`, with Configurations.jl | #69 | merged; integration test passed |
-| 1. Fix the failure path, add diagnostics and MPPDC settings | #68 | in review |
-| 2. Behavior-preserving refactor of `ipp_group.jl` | not started | needs a WM regression baseline first |
-| 3. Robustness: make the failing years solve | not started | diagnosis under way (below) |
-| Best duality gap shared across IPPs and equilibrium iterations | #71 | issue; changes results, so its own PR |
+| 1. Fix the failure path, add diagnostics and MPPDC settings | #68 | merged |
+| Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
+| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: `eh/62-refactor-a` | in progress |
+| Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
+| 3. Robustness: make the failing years solve | not started | after #71; diagnosis under way (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
 
 ### Step 1 (#68): failure path, diagnostics, settings
@@ -32,7 +33,7 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 
 `ipp_group.jl` is about 5,800 lines, and `ipp_cap_upper` alone is about 2,700. The goal is code that is easier to read and diagnose, with no change in results.
 
-- **Regression baseline first.** No test covers WM/MPPDC; the driver test covers VIU only. Run a short WM config and save its outputs and per-iteration duality gaps, then compare after every refactor step. HEMIntegratedTesting.jl can run this comparison.
+- **Regression baseline.** No unit or driver test covers WM/MPPDC; the driver test covers VIU only. HEMIntegratedTesting.jl's `model_config_wm_complex.yaml` on the BA-level data (6 BAs, 2021–2023, one IPP) runs WM with `MPPDCMERTransStorage` in about an hour, and on 2026-12-09 it gave identical results on two branches with the same model. Each check compares `eh/issue-62-develop` with a commit on the refactor branch, given by its SHA so the base run is reused. Also compare the per-iteration duality gaps in `run_hem.log`, which the CSV comparison doesn't cover.
 - **2a:**
   - Split into three files: the agent and its options (`ipp_group.jl`), the model builders (`ipp_group_mppdc_model.jl`) and the iteration loop with its diagnostics (`ipp_group_mppdc_solve.jl`).
   - One table of the McCormick terms drives dual extraction, bound windows and envelope constraints. Today they are written out four times.
@@ -43,7 +44,7 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
   - One builder for the dispatch constraints the lower and upper levels share.
   - Split `ipp_cap_upper` into named parts.
 
-**To coordinate:** other planned work also aims at more readable models and better iteration structure. Step 2 should be aligned with it, or folded into it, before it starts.
+**Order after step 2.** #71 and step 3 change results, so they come after the refactor, and one baseline serves it and #71. They are also simpler on the new structure: #71 becomes a change to the iteration-state struct; the new bound windows (step 3, items 1 and 3) go in the single table-driven dual-window code from 2a; and unserved energy in the lower level (item 2) goes in the dispatch builder 2b shares between the levels.
 
 ### Step 3: robustness
 
