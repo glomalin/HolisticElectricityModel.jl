@@ -16,7 +16,7 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Run configuration defined once in `src`, with Configurations.jl | #69 | merged; integration test passed |
 | 1. Fix the failure path, add diagnostics and MPPDC settings | #68 | merged |
 | Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
-| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: `eh/62-refactor-a` | in progress |
+| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: `eh/62-refactor-a` | 2a done, integration check pending; 2b next |
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosis under way (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
@@ -34,17 +34,20 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 `ipp_group.jl` is about 5,800 lines, and `ipp_cap_upper` alone is about 2,700. The goal is code that is easier to read and diagnose, with no change in results.
 
 - **Regression baseline.** No unit or driver test covers WM/MPPDC; the driver test covers VIU only. HEMIntegratedTesting.jl's `model_config_wm_complex.yaml` on the BA-level data (6 BAs, 2021–2023, one IPP) runs WM with `MPPDCMERTransStorage` in about an hour, and on 2026-12-09 it gave identical results on two branches with the same model. Each check compares `eh/issue-62-develop` with a commit on the refactor branch, given by its SHA so the base run is reused. Also compare the per-iteration duality gaps in `run_hem.log`, which the CSV comparison doesn't cover.
-- **2a:**
-  - Split into three files: the agent and its options (`ipp_group.jl`), the model builders (`ipp_group_mppdc_model.jl`) and the iteration loop with its diagnostics (`ipp_group_mppdc_solve.jl`).
-  - One table of the McCormick terms drives dual extraction, bound windows and envelope constraints. Today they are written out four times.
-  - A small struct for the iteration state.
-  - Remove dead code: the unused lower-level dual solve, and the algorithms whose solve methods were deleted (`LagrangeDecomposition`, `MIQP`, `MPPDCMER`).
+- **Faster check, after each commit.** Build the first year's models (lower level, then the upper level twice: once with new duals and once reusing them) on the same BA-level data with HiGHS, write them in LP format and compare them byte for byte with the base's. It takes about 3 minutes and needs no Gurobi license. Every 2a commit gave identical files.
+- **2a (done):**
+  - Split into three files: the agent and its options (`ipp_group.jl`), the model builders (`ipp_group_mppdc_model.jl`) and the iteration loop with its diagnostics (`ipp_group_mppdc_solve.jl`). The builders no longer solve; the loop does.
+  - One table, `MCCORMICK_TERMS`, of the 12 dual-capacity products drives dual extraction, bound windows, product variables and the 48 envelope constraints, which were written out per term.
+  - The loop is shorter: the lower-level solve with its retry, and the DER capacity updates, are functions. A struct for the iteration state didn't earn its keep once the loop was short, so the state stays in local variables.
+  - The hand-written lower-level dual was solved every iteration and never used. It now runs only with the new setting `mppdc.check_lower_dual`, which compares its objective with the lower level's. On the BA-level case they agree exactly, which supports the upper level's dual-feasibility constraints, the same algebra.
+  - Removed the algorithms whose solve methods were deleted (`LagrangeDecomposition`, `MIQP`, `MPPDCMER`), and the solver keys only they used.
 - **2b:**
+  - Remove `IPPGroup` fields nothing reads (Lagrange multipliers, `*_temp` results, `u_*` duals).
   - Named `@expression`s for cumulative capacity, instead of the same sum written out about 90 times.
   - One builder for the dispatch constraints the lower and upper levels share.
   - Split `ipp_cap_upper` into named parts.
 
-**Order after step 2.** #71 and step 3 change results, so they come after the refactor, and one baseline serves it and #71. They are also simpler on the new structure: #71 becomes a change to the iteration-state struct; the new bound windows (step 3, items 1 and 3) go in the single table-driven dual-window code from 2a; and unserved energy in the lower level (item 2) goes in the dispatch builder 2b shares between the levels.
+**Order after step 2.** #71 and step 3 change results, so they come after the refactor, and one baseline serves it and #71. They are also simpler on the new structure: #71 is a change in one place in the now-short loop; the new bound windows (step 3, items 1 and 3) go in the single table-driven dual-window code from 2a; and unserved energy in the lower level (item 2) goes in the dispatch builder 2b shares between the levels.
 
 ### Step 3: robustness
 
@@ -60,6 +63,8 @@ Duals of new-build technologies with no capacity in the lower level are often de
 **Scenario-3 with `max_build = 500`: the lower level is infeasible in 2027.** Its IIS is a genuine supply shortfall: no dispatch of the fixed capacities meets load on day 108, hours 12–16, across p129–p134, with storage and transmission limits included. The lower level has no unserved-energy slack, so it can't solve, and the iteration goes on with stale duals.
 
 The scenario-1 run with `max_build = 500` is still going.
+
+**Found in 2a, to check:** only the first lower-level solve of a year uses the previous year's DER aggregator capacities and BTM storage availability. The upper level, and any later lower-level solve in the same year, use the current year's, so the lower level's inputs change between its first and second solve. The refactor keeps this and documents it, but it may be unintended.
 
 Changes to consider, in order:
 
