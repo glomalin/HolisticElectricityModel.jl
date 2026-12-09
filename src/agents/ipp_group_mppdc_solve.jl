@@ -1020,6 +1020,17 @@ function report_conflict(model::JuMP.Model, path::AbstractString, description::A
     end
 end
 
+"""
+Solve `model`, logging `description` and timing the solve as `timer_label` in `HEM_TIMER`.
+"""
+function optimize_mppdc_model!(model, description, timer_label)
+    @info(description)
+    TimerOutputs.@timeit HEM_TIMER timer_label begin
+        optimize!(model)
+    end
+    return model
+end
+
 function solve_agent_problem_ipp_cap(
     ipp::IPPGroup,
     ipp_opts::IPPOptions{MPPDCMERTransStorage},
@@ -1101,6 +1112,10 @@ function solve_agent_problem_ipp_cap(
                 ipp, ipp_opts, model_data, delta_t, window_length,
                 customers, der_aggregator, green_developer, solver
             )
+            optimize_mppdc_model!(
+                MPPDCMER_lower, "MPPDC lower level primal",
+                "optimize! MPPDC McCormic Envelope Relaxation lower level primal",
+            )
             push!(jump_model, MPPDCMER_lower)
             if termination_status(MPPDCMER_lower) != OPTIMAL
                 @info "Lower-level problem terminated as $(termination_status(MPPDCMER_lower)). " *
@@ -1110,6 +1125,10 @@ function solve_agent_problem_ipp_cap(
                 MPPDCMER_lower = ipp_cap_lower(
                     ipp, ipp_opts, model_data, delta_t, window_length,
                     customers, der_aggregator, green_developer, solver
+                )
+                optimize_mppdc_model!(
+                    MPPDCMER_lower, "MPPDC lower level primal",
+                    "optimize! MPPDC McCormic Envelope Relaxation lower level primal",
                 )
                 jump_model[end] = MPPDCMER_lower
                 if termination_status(MPPDCMER_lower) != OPTIMAL
@@ -1142,6 +1161,10 @@ function solve_agent_problem_ipp_cap(
                 ipp, ipp_opts, model_data, delta_t, window_length,
                 customers, der_aggregator, green_developer, solver
             )
+            optimize_mppdc_model!(
+                MPPDCMER_lower_dual, "MPPDC lower level dual",
+                "optimize! MPPDC McCormic Envelope Relaxation lower level dual problem",
+            )
             # jump_model[end] = MPPDCMER_lower_dual
         end
 
@@ -1170,6 +1193,7 @@ function solve_agent_problem_ipp_cap(
             regulator, customers, der_aggregator, green_developer;
             max_build = settings.max_build,
         )
+        optimize_mppdc_model!(WMDER_IPP, "MPPDC upper level", "optimize! MPPDC with transmission and storage")
         push!(jump_model, WMDER_IPP)
 
         if (termination_status(WMDER_IPP) != OPTIMAL) && (termination_status(WMDER_IPP) != LOCALLY_SOLVED)

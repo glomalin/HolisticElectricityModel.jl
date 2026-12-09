@@ -539,11 +539,6 @@ function ipp_cap_lower(
         ) - charge_C_bounds[y, p, s, z, d, t] - discharge_C_bounds[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) >= 0
     )
 
-    @info("MPPDC lower level primal")
-    TimerOutputs.@timeit HEM_TIMER "optimize! MPPDC McCormic Envelope Relaxation lower level primal" begin
-        optimize!(MPPDCMER_lower)
-    end
-
     return MPPDCMER_lower
 end
 
@@ -967,11 +962,6 @@ function ipp_cap_lower_dual(
         ],
         - psi_C_lower[y, p, s, z, d, t] + theta_C_energy_lower[y, p, s, z, d, t] >= 0
     )
-
-    @info("MPPDC lower level dual")
-    TimerOutputs.@timeit HEM_TIMER "optimize! MPPDC McCormic Envelope Relaxation lower level dual problem" begin
-        optimize!(MPPDCMER_lower_dual)
-    end
 
     return MPPDCMER_lower_dual
 end
@@ -3701,11 +3691,6 @@ function ipp_cap_upper(
         sum(model_data.omega(d) * delta_t * ipp.Net_Load_my(y, z, d, t) for z in model_data.index_z, d in model_data.index_d, t in model_data.index_t)) / constraint_scaling >=
         0
     )
-
-    @info("MPPDC upper level")
-    TimerOutputs.@timeit HEM_TIMER "optimize! MPPDC with transmission and storage" begin
-        optimize!(WMDER_IPP)
-    end
 
     return WMDER_IPP
 end
