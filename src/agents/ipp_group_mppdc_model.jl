@@ -142,6 +142,9 @@ sum_over_window(param, model_data, y, idx...) =
 sum_since_run_start(param, model_data, y, idx...) =
     sum(param(Symbol(Int(yr)), idx...) for yr in model_data.year(first(model_data.index_y_fix)):model_data.year(y))
 
+"Every IPP but `p_star`, for sums over the other IPPs (pass `init = 0.0`: with one IPP there are none)."
+other_ipps(ipp, p_star) = filter(!=(p_star), ipp.index_p.elements)
+
 # IPP p's capacity in year y as the upper level counts it, from the IPP's current plan (x_R_my,
 # x_C_my, ...) rather than the upper level's variables: existing capacity less the retirements
 # before the window (x_R_cumu) and those planned within it up to y, and new capacity built before
@@ -853,7 +856,7 @@ function remaining_existing_capacity(existing, retired_before_window, p, k, z)
 end
 
 """
-The upper-level (MPPDC) model for IPP `p_star`: its capacity decisions, the lower level's primal
+The upper-level (MPPDC) WMDER_IPP for IPP `p_star`: its capacity decisions, the lower level's primal
 and dual constraints with strong duality, McCormick envelopes for the bilinear dual × capacity
 terms, and the capacity-market and RPS constraints. `mcbnds` holds the dual windows from the
 last lower-level solve, by McCormick term.
@@ -866,58 +869,65 @@ function ipp_cap_upper(
     cust_year = customers.current_year
     dera_year = der_aggregator.current_year
 
-    model = get_new_jump_model(ipp_opts.solvers["solve_agent_problem_ipp_mppdc"])
+    WMDER_IPP = get_new_jump_model(ipp_opts.solvers["solve_agent_problem_ipp_mppdc"])
 
     capacity_bounds = cumulative_capacity_bounds(ipp, p_star, model_data, max_build)
-    add_upper_variables!(model, ipp, p_star, model_data, capacity_bounds)
+    add_upper_variables!(WMDER_IPP, ipp, p_star, model_data, capacity_bounds)
     set_upper_parameters!(ipp, model_data, regulator, customers, der_aggregator, cust_year, dera_year)
     @objective(
-        model, Max,
-        upper_objective(model, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year),
+        WMDER_IPP, Max,
+        upper_objective(WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year),
     )
-    add_retirement_limits!(model, ipp, model_data)
-    add_dual_feasibility!(model, ipp, model_data, delta_t)
+    add_retirement_limits!(WMDER_IPP, ipp, model_data)
+    add_dual_feasibility!(WMDER_IPP, ipp, model_data, delta_t)
     add_upper_primal_feasibility!(
-        model, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year,
+        WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year,
     )
-    add_strong_duality!(model, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year)
-    add_capacity_linking!(model, ipp, model_data)
+    add_strong_duality!(WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year)
+    add_capacity_linking!(WMDER_IPP, ipp, model_data)
     # McCormick-envelope relaxation
     for term in MCCORMICK_TERMS
         X_L, X_U = capacity_bounds[term.capacity]
         add_mccormick_envelope!(
-            model, term, mcbnds[term.name], X_L, X_U, ipp, p_star, model_data, constraint_scaling,
+            WMDER_IPP, term, mcbnds[term.name], X_L, X_U, ipp, p_star, model_data, constraint_scaling,
         )
     end
-    add_capacity_market_constraints!(model, ipp, model_data, green_developer)
-    add_rps_constraint!(model, ipp, model_data, delta_t, constraint_scaling)
+    add_capacity_market_constraints!(WMDER_IPP, ipp, model_data, green_developer)
+    add_rps_constraint!(WMDER_IPP, ipp, model_data, delta_t, constraint_scaling)
 
-    return model
+    return WMDER_IPP
 end
 
-"The model's registered variables and expressions, to unpack by name: `(; x_R, eta) = registered(model)`."
+"""
+The model's named variables, expressions and constraints as a NamedTuple, so a function can
+unpack the ones it uses by name: `(; x_R, eta) = registered(WMDER_IPP)`. JuMP registers every
+named `@variable`, `@expression` and `@constraint` in the model's object dictionary (the
+`model[:x_R]` lookup); this turns that dictionary into a NamedTuple, and `(; a, b) = nt` is
+Julia's destructuring by field name.
+"""
 registered(model) = (; object_dictionary(model)...)
 
 """
 Bounds on p_star's cumulative retirements and builds within the window (`x_R_mce`, `x_C_mce`,
-`x_stor_R_mce`, `x_stor_C_mce`), by capacity name, as `(lower, upper)`. They bound those variables
-and are the capacity corners of the McCormick envelopes. Retirements are bounded by the
-existing capacity p_star has left at the start of the window, builds by `max_build`.
+`x_stor_R_mce`, `x_stor_C_mce`), as `(lower, upper)` keyed by `McCormickTerm.capacity` (`:x_R`,
+`:x_C`, `:x_stor_R`, `:x_stor_C`). They bound those variables and are the capacity corners of the
+McCormick envelopes. They are not `ipp.x_*_cumu`, which hold retirements and builds before the window. Lower bounds are 0; retirements are bounded above by
+the existing capacity p_star has left at the start of the window, builds by `max_build`.
 """
 function cumulative_capacity_bounds(ipp, p_star, model_data, max_build)
-    X_R_cumu_L = initialize_param("x_R_L", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z)
-    X_R_cumu_U = initialize_param("x_R_U", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z)
-    fill!(X_R_cumu_U, NaN)
-    X_R_stor_cumu_L = initialize_param("x_R_stor_L", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z)
-    X_R_stor_cumu_U = initialize_param("x_R_stor_U", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z)
-    fill!(X_R_stor_cumu_U, NaN)
+    X_R_mce_L = initialize_param("x_R_L", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z)
+    X_R_mce_U = initialize_param("x_R_U", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z)
+    fill!(X_R_mce_U, NaN)
+    X_stor_R_mce_L = initialize_param("x_R_stor_L", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z)
+    X_stor_R_mce_U = initialize_param("x_R_stor_U", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z)
+    fill!(X_stor_R_mce_U, NaN)
     # Existing capacity p_star has left at the start of the window. It bounds cumulative
     # retirements within the window (x_R_mce, x_stor_R_mce); Eq_sigma and Eq_sigma_stor enforce
     # the same limit.
     for y in model_data.index_y
         for k in ipp.index_k_existing
             for z in model_data.index_z
-                X_R_cumu_U(y, k, z, :) .= remaining_existing_capacity(
+                X_R_mce_U(y, k, z, :) .= remaining_existing_capacity(
                     ipp.x_E_my(p_star, z, k), ipp.x_R_cumu(p_star, k, z), p_star, k, z,
                 )
             end
@@ -926,23 +936,23 @@ function cumulative_capacity_bounds(ipp, p_star, model_data, max_build)
     for y in model_data.index_y
         for s in ipp.index_stor_existing
             for z in model_data.index_z
-                X_R_stor_cumu_U(y, s, z, :) .= remaining_existing_capacity(
+                X_stor_R_mce_U(y, s, z, :) .= remaining_existing_capacity(
                     ipp.x_stor_E_my(p_star, z, s), ipp.x_stor_R_cumu(p_star, s, z), p_star, s, z,
                 )
             end
         end
     end
 
-    X_C_cumu_L = initialize_param("x_C_L", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z)
-    X_C_cumu_U = initialize_param("x_C_U", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z)
-    X_C_stor_cumu_L = initialize_param("x_C_stor_L", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z)
-    X_C_stor_cumu_U = initialize_param("x_C_stor_U", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z)
+    X_C_mce_L = initialize_param("x_C_L", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z)
+    X_C_mce_U = initialize_param("x_C_U", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z)
+    X_stor_C_mce_L = initialize_param("x_C_stor_L", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z)
+    X_stor_C_mce_U = initialize_param("x_C_stor_U", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z)
     for y in model_data.index_y
         for k in ipp.index_k_new
             for z in model_data.index_z
                 # need to have constraints in the optimization as well
                 # this hard-coded number needs to change
-                X_C_cumu_U(y, k, z, :) .= max_build
+                X_C_mce_U(y, k, z, :) .= max_build
             end
         end
     end
@@ -951,16 +961,16 @@ function cumulative_capacity_bounds(ipp, p_star, model_data, max_build)
             for z in model_data.index_z
                 # need to have constraints in the optimization as well
                 # this hard-coded number needs to change
-                X_C_stor_cumu_U(y, s, z, :) .= max_build
+                X_stor_C_mce_U(y, s, z, :) .= max_build
             end
         end
     end
 
     return Dict(
-        :x_R => (X_R_cumu_L, X_R_cumu_U),
-        :x_C => (X_C_cumu_L, X_C_cumu_U),
-        :x_stor_R => (X_R_stor_cumu_L, X_R_stor_cumu_U),
-        :x_stor_C => (X_C_stor_cumu_L, X_C_stor_cumu_U),
+        :x_R => (X_R_mce_L, X_R_mce_U),
+        :x_C => (X_C_mce_L, X_C_mce_U),
+        :x_stor_R => (X_stor_R_mce_L, X_stor_R_mce_U),
+        :x_stor_C => (X_stor_C_mce_L, X_stor_C_mce_U),
     )
 end
 
@@ -970,110 +980,103 @@ cumulative `*_mce` copies), its within-window and capacity expressions, every IP
 (`y_E`, `charge_E`, ...), the lower level's duals (`miu`, `eta`, `lambda`, `theta_*`, ...), the
 McCormick product variables, and the capacity-market flows.
 """
-function add_upper_variables!(model, ipp, p_star, model_data, capacity_bounds)
+function add_upper_variables!(WMDER_IPP, ipp, p_star, model_data, capacity_bounds)
     # Positive Variables
-    @variable(model, x_C[model_data.index_y, ipp.index_k_new, model_data.index_z] >= 0)
-    @variable(model, x_R[model_data.index_y, ipp.index_k_existing, model_data.index_z] >= 0)
-    @variable(model, x_stor_C[model_data.index_y, ipp.index_stor_new, model_data.index_z] >= 0)
-    @variable(model, x_stor_R[model_data.index_y, ipp.index_stor_existing, model_data.index_z] >= 0)
+    @variable(WMDER_IPP, x_C[model_data.index_y, ipp.index_k_new, model_data.index_z] >= 0)
+    @variable(WMDER_IPP, x_R[model_data.index_y, ipp.index_k_existing, model_data.index_z] >= 0)
+    @variable(WMDER_IPP, x_stor_C[model_data.index_y, ipp.index_stor_new, model_data.index_z] >= 0)
+    @variable(WMDER_IPP, x_stor_R[model_data.index_y, ipp.index_stor_existing, model_data.index_z] >= 0)
 
     # p_star's retirements and builds within the window up to year y. Retirements and builds before
     # the window are the parameters ipp.x_R_cumu, ipp.x_C_cumu, ...
     window_through(y) = model_data.year(first(model_data.index_y)):model_data.year(y)
     @expression(
-        model,
+        WMDER_IPP,
         x_R_in_window[y in model_data.index_y, k in ipp.index_k_existing, z in model_data.index_z],
         sum(x_R[Symbol(Int(yr)), k, z] for yr in window_through(y))
     )
     @expression(
-        model,
+        WMDER_IPP,
         x_C_in_window[y in model_data.index_y, k in ipp.index_k_new, z in model_data.index_z],
         sum(x_C[Symbol(Int(yr)), k, z] for yr in window_through(y))
     )
     @expression(
-        model,
+        WMDER_IPP,
         x_stor_R_in_window[y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z],
         sum(x_stor_R[Symbol(Int(yr)), s, z] for yr in window_through(y))
     )
     @expression(
-        model,
+        WMDER_IPP,
         x_stor_C_in_window[y in model_data.index_y, s in ipp.index_stor_new, z in model_data.index_z],
         sum(x_stor_C[Symbol(Int(yr)), s, z] for yr in window_through(y))
     )
     # p_star's capacity in year y: existing capacity less retirements before and within the window,
     # and new capacity built before and within the window
     @expression(
-        model,
+        WMDER_IPP,
         capacity_E[y in model_data.index_y, k in ipp.index_k_existing, z in model_data.index_z],
         ipp.x_E_my(p_star, z, k) - x_R_in_window[y, k, z] - ipp.x_R_cumu(p_star, k, z)
     )
     @expression(
-        model,
+        WMDER_IPP,
         capacity_C[y in model_data.index_y, k in ipp.index_k_new, z in model_data.index_z],
         x_C_in_window[y, k, z] + ipp.x_C_cumu(p_star, k, z)
     )
     @expression(
-        model,
+        WMDER_IPP,
         capacity_stor_E[y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z],
         ipp.x_stor_E_my(p_star, z, s) - x_stor_R_in_window[y, s, z] - ipp.x_stor_R_cumu(p_star, s, z)
     )
     @expression(
-        model,
+        WMDER_IPP,
         capacity_stor_C[y in model_data.index_y, s in ipp.index_stor_new, z in model_data.index_z],
         x_stor_C_in_window[y, s, z] + ipp.x_stor_C_cumu(p_star, s, z)
     )
 
     @variable(
-        model,
+        WMDER_IPP,
         y_E[model_data.index_y, ipp.index_p, ipp.index_k_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         y_C[model_data.index_y, ipp.index_p, ipp.index_k_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model, 
+        WMDER_IPP, 
         miu[model_data.index_y, model_data.index_z, model_data.index_d, model_data.index_t]
     )
     @variable(
-        model,
+        WMDER_IPP,
         eta[model_data.index_y, ipp.index_p, ipp.index_k_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         lambda[model_data.index_y, ipp.index_p, ipp.index_k_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
 
     # Variables that Represent Bilinear Terms
     for term in MCCORMICK_TERMS
-        add_mccormick_product_variable!(model, term, ipp, model_data)
+        add_mccormick_product_variable!(WMDER_IPP, term, ipp, model_data)
     end
 
     # Cumulative Retirement of p_star
-    @variable(model, x_R_mce[model_data.index_y, ipp.index_k_existing, model_data.index_z] >= 0)
-    @variable(model, x_stor_R_mce[model_data.index_y, ipp.index_stor_existing, model_data.index_z] >= 0)
+    @variable(WMDER_IPP, x_R_mce[model_data.index_y, ipp.index_k_existing, model_data.index_z] >= 0)
+    @variable(WMDER_IPP, x_stor_R_mce[model_data.index_y, ipp.index_stor_existing, model_data.index_z] >= 0)
     # cumulative investment of p_star
-    @variable(model, x_C_mce[model_data.index_y, ipp.index_k_new, model_data.index_z] >= 0)
-    @variable(model, x_stor_C_mce[model_data.index_y, ipp.index_stor_new, model_data.index_z] >= 0)
+    @variable(WMDER_IPP, x_C_mce[model_data.index_y, ipp.index_k_new, model_data.index_z] >= 0)
+    @variable(WMDER_IPP, x_stor_C_mce[model_data.index_y, ipp.index_stor_new, model_data.index_z] >= 0)
 
-    _, X_R_cumu_U = capacity_bounds[:x_R]
-    _, X_R_stor_cumu_U = capacity_bounds[:x_stor_R]
-    _, X_C_cumu_U = capacity_bounds[:x_C]
-    _, X_C_stor_cumu_U = capacity_bounds[:x_stor_C]
-    # Bounds on Retirements and Builds
-    # adjust upper bound of X_C for specific technology
-    for y in model_data.index_y, z in model_data.index_z, k in ipp.index_k_existing
-        set_upper_bound(x_R_mce[y, k, z], X_R_cumu_U(y, k, z))
-    end
-    for y in model_data.index_y, z in model_data.index_z, s in ipp.index_stor_existing
-        set_upper_bound(x_stor_R_mce[y, s, z], X_R_stor_cumu_U(y, s, z))
-    end
-
-    for y in model_data.index_y, z in model_data.index_z, k in ipp.index_k_new
-        set_upper_bound(x_C_mce[y, k, z], X_C_cumu_U(y, k, z))
-    end
-    for y in model_data.index_y, z in model_data.index_z, s in ipp.index_stor_new
-        set_upper_bound(x_stor_C_mce[y, s, z], X_C_stor_cumu_U(y, s, z))
+    # Bounds on p_star's cumulative retirements and builds within the window
+    for (cap, index_tech) in (
+        (:x_R, ipp.index_k_existing), (:x_stor_R, ipp.index_stor_existing),
+        (:x_C, ipp.index_k_new), (:x_stor_C, ipp.index_stor_new),
+    )
+        x_mce = WMDER_IPP[Symbol(cap, "_mce")]
+        L, U = capacity_bounds[cap]
+        for y in model_data.index_y, z in model_data.index_z, k in index_tech
+            set_lower_bound(x_mce[y, k, z], L(y, k, z))
+            set_upper_bound(x_mce[y, k, z], U(y, k, z))
+        end
     end
 
     # the constraint that makes multi-year look-ahead hard to solve
@@ -1085,101 +1088,101 @@ function add_upper_variables!(model, ipp, p_star, model_data, capacity_bounds)
 
     # More Variables
     @variable(
-        model,
+        WMDER_IPP,
         charge_E[model_data.index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         discharge_E[model_data.index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         charge_C[model_data.index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         discharge_C[model_data.index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         energy_E[model_data.index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         energy_C[model_data.index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         flow[model_data.index_y, ipp.index_l, model_data.index_d, model_data.index_t]
     )
 
     @variable(
-        model,
+        WMDER_IPP,
         iota_min[model_data.index_y, ipp.index_l, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         iota_max[model_data.index_y, ipp.index_l, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         psi_E[model_data.index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t]
     )
     @variable(
-        model,
+        WMDER_IPP,
         theta_E_energy[model_data.index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         theta_E_discharge[model_data.index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         theta_E_charge[model_data.index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         pi_E_discharge[model_data.index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         pi_E_charge[model_data.index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         kappa_E[model_data.index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         psi_C[model_data.index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t]
     )
     @variable(
-        model,
+        WMDER_IPP,
         theta_C_energy[model_data.index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         theta_C_discharge[model_data.index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         theta_C_charge[model_data.index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         pi_C_discharge[model_data.index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         pi_C_charge[model_data.index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
-        model,
+        WMDER_IPP,
         kappa_C[model_data.index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
 
     @variable(
-        model,
+        WMDER_IPP,
         flow_cap[model_data.index_y, ipp.index_l]
     )
     return
@@ -1236,7 +1239,7 @@ function set_upper_parameters!(ipp, model_data, regulator, customers, der_aggreg
     for y in model_data.index_y, z in model_data.index_z
         # Reserve_req_my only includes net load (no green developers' buildouts and exogenous export/import)
         # Green developers' buildouts and exogenous export/import are included on the supply-side of capacity markets
-        # Since we model capacity markets as a whole region, no endogenous export/import is considered
+        # Since we WMDER_IPP capacity markets as a whole region, no endogenous export/import is considered
         ipp.Reserve_req_my(y, z, :) .= (1.0 + regulator.r(z, y)) * ipp.Max_Net_Load_my(y, z)
     end
 
@@ -1252,8 +1255,8 @@ function set_upper_parameters!(ipp, model_data, regulator, customers, der_aggreg
 end
 
 "p_star's unforced capacity (UCAP) in year `y`: its capacities weighted by their capacity credits."
-function ucap_p_star(model, ipp, model_data, y)
-    (; capacity_E, capacity_C, capacity_stor_E, capacity_stor_C) = registered(model)
+function ucap_p_star(WMDER_IPP, ipp, model_data, y)
+    (; capacity_E, capacity_C, capacity_stor_E, capacity_stor_C) = registered(WMDER_IPP)
     return sum(
         ipp.capacity_credit_E_my(y, z, k) * capacity_E[y, k, z] for k in ipp.index_k_existing, z in model_data.index_z
     ) + sum(
@@ -1270,67 +1273,55 @@ Total unforced capacity in year `y` offered to the capacity market: p_star's (`u
 other IPPs' from their plans, and green-technology subscriptions, less exogenous exports at peak.
 """
 function ucap_total(model, ipp, p_star, model_data, green_developer, y)
-    if length(ipp.index_p) >= 2
-        return ucap_p_star(model, ipp, model_data, y) +
+    return ucap_p_star(model, ipp, model_data, y) +
         sum(
-            ipp.capacity_credit_E_my(y, z, k) * planned_capacity_E(ipp, model_data, y, p, k, z) for k in ipp.index_k_existing,
-            p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
-            z in model_data.index_z
+            ipp.capacity_credit_E_my(y, z, k) * planned_capacity_E(ipp, model_data, y, p, k, z)
+            for k in ipp.index_k_existing, p in other_ipps(ipp, p_star), z in model_data.index_z;
+            init = 0.0,
         ) +
         sum(
-            ipp.capacity_credit_C_my(y, z, k) * planned_capacity_C(ipp, model_data, y, p, k, z) for k in ipp.index_k_new,
-            p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
-            z in model_data.index_z
+            ipp.capacity_credit_C_my(y, z, k) * planned_capacity_C(ipp, model_data, y, p, k, z)
+            for k in ipp.index_k_new, p in other_ipps(ipp, p_star), z in model_data.index_z;
+            init = 0.0,
         ) +
         sum(
-            ipp.capacity_credit_stor_E_my(y, z, s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z) for s in ipp.index_stor_existing,
-            p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
-            z in model_data.index_z
+            ipp.capacity_credit_stor_E_my(y, z, s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z)
+            for s in ipp.index_stor_existing, p in other_ipps(ipp, p_star), z in model_data.index_z;
+            init = 0.0,
         ) +
         sum(
-            ipp.capacity_credit_stor_C_my(y, z, s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z) for s in ipp.index_stor_new,
-            p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
-            z in model_data.index_z
+            ipp.capacity_credit_stor_C_my(y, z, s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z)
+            for s in ipp.index_stor_new, p in other_ipps(ipp, p_star), z in model_data.index_z;
+            init = 0.0,
         ) +
         # green technology subscription
         sum(
             ipp.capacity_credit_C_my(y, z, j) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
             for j in green_developer.index_j, (z, h) in model_data.index_z_h_map
-        ) - 
+        ) -
         # put exogenous export on the supply-side
         # don't have endogenous export/import because the capacity market clearing here assumes the entire region
         sum(ipp.eximport_my(y, z, ipp.Max_Net_Load_my_dict[y, z][1], ipp.Max_Net_Load_my_dict[y, z][2]) for z in model_data.index_z)
-    else
-        return ucap_p_star(model, ipp, model_data, y) +
-        # green technology subscription
-        sum(
-            ipp.capacity_credit_C_my(y, z, j) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
-            for j in green_developer.index_j, (z, h) in model_data.index_z_h_map
-        ) - 
-        # put exogenous export on the supply-side
-        # don't have endogenous export/import because the capacity market clearing here assumes the entire region
-        sum(ipp.eximport_my(y, z, ipp.Max_Net_Load_my_dict[y, z][1], ipp.Max_Net_Load_my_dict[y, z][2]) for z in model_data.index_z)
-    end
 end
 
 """
 p_star's objective: capacity-market revenue less fixed costs, plus energy-market profit written
 through the lower level's duals (strong duality), over the window's years.
 """
-function upper_objective(model, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year)
+function upper_objective(WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year)
     (;
         y_E, y_C, x_C, x_stor_C, x_R_in_window, x_stor_R_in_window, miu, eta, lambda,
         iota_min, iota_max, theta_E_energy, theta_E_discharge, theta_E_charge, pi_E_charge,
         kappa_E, theta_C_energy, theta_C_discharge, theta_C_charge, pi_C_charge, kappa_C,
-    ) = registered(model)
+    ) = registered(WMDER_IPP)
     z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
 
     return begin
         sum(
             # capacity revenue
             ipp.pvf_onm(y, p_star) * (
-                ucap_p_star(model, ipp, model_data, y) * (
-                    ipp.Capacity_intercept_my(y) + ipp.Capacity_slope_my(y) * ucap_total(model, ipp, p_star, model_data, green_developer, y)
+                ucap_p_star(WMDER_IPP, ipp, model_data, y) * (
+                    ipp.Capacity_intercept_my(y) + ipp.Capacity_slope_my(y) * ucap_total(WMDER_IPP, ipp, p_star, model_data, green_developer, y)
                 )
             ) -
             # fixed costs
@@ -1377,49 +1368,42 @@ function upper_objective(model, ipp, p_star, model_data, delta_t, customers, der
             ipp.pvf_cap(y, p_star) * sum(
                 (1.0 - ipp.ITCStor_new_my(y, s)) * ipp.CapEx_stor_my(y, p_star, z, s) * x_stor_C[y, s, z] 
                 for s in ipp.index_stor_new, z in model_data.index_z) +
-            # Linearized profit term
+            # Linearized profit term. Its dual × capacity sums run over the other IPPs only, with their
+            # planned capacities.
             ipp.pvf_onm(y, p_star) * (
                 sum(
                     miu[y, z, d, t] * (
-                        sum(
-                            customers.gamma(z, h) * customers.d_my(y, h, z, d, t) for
-                            h in z_to_h_dict[z]
-                        ) + 
-                        ipp.eximport_my(y, z, d, t) -
-                        # total DG generation at time t
-                        sum(
-                            customers.rho_DG(h, m, z, d, t) * customers.total_der_capacity_my(cust_year, z, h, m) for
-                            h in z_to_h_dict[z], m in customers.index_m
-                        ) * (1 + ipp.loss_dist) +
-                        # remove aggregated behind-the-meter pv/storage generation/consumption since they're front-of-the-meter now
-                        sum(
-                            customers.rho_DG(h, m, z, d, t) * der_aggregator.aggregation_level(dera_year, z) * 
-                            customers.total_pv_stor_capacity_my(cust_year, z, h, m) for h in z_to_h_dict[z], m in (:BTMStorage, :BTMPV)
-                        ) * (1 + ipp.loss_dist) -
-                        # green technology subscription at time t
-                        sum(
-                            ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
-                            for j in green_developer.index_j, h in z_to_h_dict[z]
-                        )
+                    sum(
+                        customers.gamma(z, h) * customers.d_my(y, h, z, d, t) for
+                        h in z_to_h_dict[z]
+                    ) + 
+                    ipp.eximport_my(y, z, d, t) -
+                    # total DG generation at time t
+                    sum(
+                        customers.rho_DG(h, m, z, d, t) * customers.total_der_capacity_my(cust_year, z, h, m) for
+                        h in z_to_h_dict[z], m in customers.index_m
+                    ) * (1 + ipp.loss_dist) +
+                    # remove aggregated behind-the-meter pv/storage generation/consumption since they're front-of-the-meter now
+                    sum(
+                        customers.rho_DG(h, m, z, d, t) * der_aggregator.aggregation_level(dera_year, z) * 
+                        customers.total_pv_stor_capacity_my(cust_year, z, h, m) for h in z_to_h_dict[z], m in (:BTMStorage, :BTMPV)
+                    ) * (1 + ipp.loss_dist) -
+                    # green technology subscription at time t
+                    sum(
+                        ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
+                        for j in green_developer.index_j, h in z_to_h_dict[z]
+                    )
                     ) for z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-                ) - ( # the reason I choose to do it this way (remove p_star from all p) is because there may be issue when p_star is the only IPP
-                    sum(
-                        eta[y, p, k, z, d, t] *
-                        ipp.rho_E_my(p, k, z, d, t) * planned_capacity_E(ipp, model_data, y, p, k, z) for k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - sum(
-                        eta[y, p_star, k, z, d, t] *
-                        ipp.rho_E_my(p_star, k, z, d, t) * planned_capacity_E(ipp, model_data, y, p_star, k, z) for k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-                    )
-                ) - (
-                    sum(
-                        lambda[y, p, k, z, d, t] *
-                        ipp.rho_C_my(p, k, z, d, t) * planned_capacity_C(ipp, model_data, y, p, k, z) for k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - sum(
-                        lambda[y, p_star, k, z, d, t] *
-                        ipp.rho_C_my(p_star, k, z, d, t) * planned_capacity_C(ipp, model_data, y, p_star, k, z) for k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-                    )
+                ) - sum(
+                    eta[y, p, k, z, d, t] *
+                    ipp.rho_E_my(p, k, z, d, t) * planned_capacity_E(ipp, model_data, y, p, k, z) for k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
+                ) - sum(
+                    lambda[y, p, k, z, d, t] *
+                    ipp.rho_C_my(p, k, z, d, t) * planned_capacity_C(ipp, model_data, y, p, k, z) for k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
                 ) + 
                 sum(
                     iota_min[y, l, d, t] * ipp.trans_capacity(l, :min)
@@ -1429,104 +1413,61 @@ function upper_objective(model, ipp, p_star, model_data, delta_t, customers, der
                     iota_max[y, l, d, t] * ipp.trans_capacity(l, :max)
                     for l in ipp.index_l, d in model_data.index_d, t in model_data.index_t
                 ) - 
-                (
-                    sum(
-                        theta_E_energy[y, p, s, z, d, t] *
-                        ipp.stor_duration_existing(s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - sum(
-                        theta_E_energy[y, p_star, s, z, d, t] *
-                        ipp.stor_duration_existing(s) * planned_capacity_stor_E(ipp, model_data, y, p_star, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-                    )
+                sum(
+                    theta_E_energy[y, p, s, z, d, t] *
+                    ipp.stor_duration_existing(s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
                 ) - 
-                (
-                    sum(
-                        theta_E_discharge[y, p, s, z, d, t] *
-                        ipp.rte_stor_E_my(y, p, z, s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - sum(
-                        theta_E_discharge[y, p_star, s, z, d, t] *
-                        ipp.rte_stor_E_my(y, p_star, z, s) * planned_capacity_stor_E(ipp, model_data, y, p_star, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-                    )
+                sum(
+                    theta_E_discharge[y, p, s, z, d, t] *
+                    ipp.rte_stor_E_my(y, p, z, s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
                 ) - 
-                (
-                    sum(
-                        theta_E_charge[y, p, s, z, d, t] * planned_capacity_stor_E(ipp, model_data, y, p, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - sum(
-                        theta_E_charge[y, p_star, s, z, d, t] * planned_capacity_stor_E(ipp, model_data, y, p_star, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-                    )
+                sum(
+                    theta_E_charge[y, p, s, z, d, t] * planned_capacity_stor_E(ipp, model_data, y, p, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
                 ) - 
-                (
-                    sum(
-                        pi_E_charge[y, p, s, z, d, t] *
-                        ipp.stor_duration_existing(s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - 
-                    sum(
-                        pi_E_charge[y, p_star, s, z, d, t] *
-                        ipp.stor_duration_existing(s) * planned_capacity_stor_E(ipp, model_data, y, p_star, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-                    )
+                sum(
+                    pi_E_charge[y, p, s, z, d, t] *
+                    ipp.stor_duration_existing(s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
                 ) -
-                (
-                    sum(
-                        kappa_E[y, p, s, z, d, t] * planned_capacity_stor_E(ipp, model_data, y, p, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - 
-                    sum(
-                        kappa_E[y, p_star, s, z, d, t] * planned_capacity_stor_E(ipp, model_data, y, p_star, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-                    )
+                sum(
+                    kappa_E[y, p, s, z, d, t] * planned_capacity_stor_E(ipp, model_data, y, p, s, z) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
                 ) - 
-                (
-                    sum(
-                        theta_C_energy[y, p, s, z, d, t] *
-                        ipp.stor_duration_new(s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - 
-                    sum(
-                        theta_C_energy[y, p_star, s, z, d, t] *
-                        ipp.stor_duration_new(s) * planned_capacity_stor_C(ipp, model_data, y, p_star, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-                    )
+                sum(
+                    theta_C_energy[y, p, s, z, d, t] *
+                    ipp.stor_duration_new(s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
                 ) - 
-                (
-                    sum(
-                        theta_C_discharge[y, p, s, z, d, t] *
-                        ipp.rte_stor_C_my(y, p, z, s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - 
-                    sum(
-                        theta_C_discharge[y, p_star, s, z, d, t] *
-                        ipp.rte_stor_C_my(y, p_star, z, s) * planned_capacity_stor_C(ipp, model_data, y, p_star, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t 
-                    )
+                sum(
+                    theta_C_discharge[y, p, s, z, d, t] *
+                    ipp.rte_stor_C_my(y, p, z, s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
                 ) - 
-                (
-                    sum(
-                        theta_C_charge[y, p, s, z, d, t] * planned_capacity_stor_C(ipp, model_data, y, p, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - 
-                    sum(
-                        theta_C_charge[y, p_star, s, z, d, t] * planned_capacity_stor_C(ipp, model_data, y, p_star, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t 
-                    )
+                sum(
+                    theta_C_charge[y, p, s, z, d, t] * planned_capacity_stor_C(ipp, model_data, y, p, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
                 ) - 
-                (
-                    sum(
-                        pi_C_charge[y, p, s, z, d, t] *
-                        ipp.stor_duration_new(s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - 
-                    sum(
-                        pi_C_charge[y, p_star, s, z, d, t] *
-                        ipp.stor_duration_new(s) * planned_capacity_stor_C(ipp, model_data, y, p_star, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-                    )
+                sum(
+                    pi_C_charge[y, p, s, z, d, t] *
+                    ipp.stor_duration_new(s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
                 ) - 
-                (
-                    sum(
-                        kappa_C[y, p, s, z, d, t] * planned_capacity_stor_C(ipp, model_data, y, p, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
-                        p in ipp.index_p
-                    ) - 
-                    sum(
-                        kappa_C[y, p_star, s, z, d, t] * planned_capacity_stor_C(ipp, model_data, y, p_star, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t 
-                    )
+                sum(
+                    kappa_C[y, p, s, z, d, t] * planned_capacity_stor_C(ipp, model_data, y, p, s, z) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
+                    p in other_ipps(ipp, p_star);
+                    init = 0.0,
                 ) -
                 # part of the item below is from revenue linearization (the part without p_star), part is from cost of p_star
                 (
@@ -1548,16 +1489,16 @@ function upper_objective(model, ipp, p_star, model_data, delta_t, customers, der
 end
 
 "p_star can't retire more existing capacity than it has (`Eq_sigma`, `Eq_sigma_stor`)."
-function add_retirement_limits!(model, ipp, model_data)
-    (; capacity_E, capacity_stor_E) = registered(model)
+function add_retirement_limits!(WMDER_IPP, ipp, model_data)
+    (; capacity_E, capacity_stor_E) = registered(WMDER_IPP)
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_sigma[y in model_data.index_y, k in ipp.index_k_existing, z in model_data.index_z],
         capacity_E[y, k, z] >= 0
     )
 
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_sigma_stor[y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z],
         capacity_stor_E[y, s, z] >= 0
     )
@@ -1565,14 +1506,14 @@ function add_retirement_limits!(model, ipp, model_data)
 end
 
 "The lower level's dual-feasibility constraints, in the lower-level duals (`miu`, `eta`, `lambda`, ...)."
-function add_dual_feasibility!(model, ipp, model_data, delta_t)
+function add_dual_feasibility!(WMDER_IPP, ipp, model_data, delta_t)
     (;
         miu, eta, lambda, iota_min, iota_max, psi_E, theta_E_energy, theta_E_discharge,
         theta_E_charge, pi_E_discharge, pi_E_charge, kappa_E, psi_C, theta_C_energy,
         theta_C_discharge, theta_C_charge, pi_C_discharge, pi_C_charge, kappa_C,
-    ) = registered(model)
+    ) = registered(WMDER_IPP)
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_dual_feasible_y_E[
             y in model_data.index_y,
             p in ipp.index_p,
@@ -1584,7 +1525,7 @@ function add_dual_feasibility!(model, ipp, model_data, delta_t)
         model_data.omega(d) * delta_t * (ipp.v_E_my(y, p, k, z, d, t) - ipp.PTC_existing(k)) - miu[y, z, d, t] + eta[y, p, k, z, d, t] >= 0
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_dual_feasible_y_C[
             y in model_data.index_y,
             p in ipp.index_p,
@@ -1596,7 +1537,7 @@ function add_dual_feasibility!(model, ipp, model_data, delta_t)
         model_data.omega(d) * delta_t * (ipp.v_C_my(y, p, k, z, d, t) - ipp.PTC_new_my(y, k)) - miu[y, z, d, t] + lambda[y, p, k, z, d, t] >= 0
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_dual_feasible_flow[
             y in model_data.index_y,
             l in ipp.index_l,
@@ -1606,7 +1547,7 @@ function add_dual_feasibility!(model, ipp, model_data, delta_t)
         sum(miu[y, z, d, t] * ipp.trans_topology(l, z) for z in model_data.index_z) - iota_min[y, l, d, t] + iota_max[y, l, d, t] == 0
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_dual_feasible_discharge_E[
             y in model_data.index_y,
             p in ipp.index_p,
@@ -1618,7 +1559,7 @@ function add_dual_feasibility!(model, ipp, model_data, delta_t)
         - miu[y, z, d, t] - psi_E[y, p, s, z, d, t] / ipp.rte_stor_E_my(y, p, z, s) * delta_t + theta_E_discharge[y, p, s, z, d, t] + pi_E_discharge[y, p, s, z, d, t] * delta_t + kappa_E[y, p, s, z, d, t] / ipp.rte_stor_E_my(y, p, z, s) >= 0
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_dual_feasible_charge_E[
             y in model_data.index_y,
             p in ipp.index_p,
@@ -1630,7 +1571,7 @@ function add_dual_feasibility!(model, ipp, model_data, delta_t)
         miu[y, z, d, t] + psi_E[y, p, s, z, d, t] * delta_t + theta_E_charge[y, p, s, z, d, t] + pi_E_charge[y, p, s, z, d, t] * delta_t + kappa_E[y, p, s, z, d, t] >= 0
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_dual_feasible_energy_E[
             y in model_data.index_y,
             p in ipp.index_p,
@@ -1644,7 +1585,7 @@ function add_dual_feasibility!(model, ipp, model_data, delta_t)
         + pi_E_charge[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)+delta_t), model_data.time.values)][1]] >= 0
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_dual_feasible_energy_last_E[
             y in model_data.index_y,
             p in ipp.index_p,
@@ -1656,7 +1597,7 @@ function add_dual_feasibility!(model, ipp, model_data, delta_t)
         - psi_E[y, p, s, z, d, t] + theta_E_energy[y, p, s, z, d, t] >= 0
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_dual_feasible_discharge_C[
             y in model_data.index_y,
             p in ipp.index_p,
@@ -1668,7 +1609,7 @@ function add_dual_feasibility!(model, ipp, model_data, delta_t)
         - miu[y, z, d, t] - psi_C[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) * delta_t + theta_C_discharge[y, p, s, z, d, t] + pi_C_discharge[y, p, s, z, d, t] * delta_t + kappa_C[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) >= 0
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_dual_feasible_charge_C[
             y in model_data.index_y,
             p in ipp.index_p,
@@ -1680,7 +1621,7 @@ function add_dual_feasibility!(model, ipp, model_data, delta_t)
         miu[y, z, d, t] + psi_C[y, p, s, z, d, t] * delta_t + theta_C_charge[y, p, s, z, d, t] + pi_C_charge[y, p, s, z, d, t] * delta_t + kappa_C[y, p, s, z, d, t] >= 0
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_dual_feasible_energy_C[
             y in model_data.index_y,
             p in ipp.index_p,
@@ -1694,7 +1635,7 @@ function add_dual_feasibility!(model, ipp, model_data, delta_t)
         + pi_C_charge[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)+delta_t), model_data.time.values)][1]] >= 0
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_dual_feasible_energy_last_C[
             y in model_data.index_y,
             p in ipp.index_p,
@@ -1713,12 +1654,12 @@ The lower level's primal constraints (`add_dispatch_constraints!`), with p_star'
 capacity expressions and other IPPs' from their plans.
 """
 function add_upper_primal_feasibility!(
-    model, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year,
+    WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year,
 )
     (;
         y_E, y_C, flow, charge_E, discharge_E, energy_E, charge_C, discharge_C, energy_C,
         capacity_E, capacity_C, capacity_stor_E, capacity_stor_C,
-    ) = registered(model)
+    ) = registered(WMDER_IPP)
     vars = (; y_E, y_C, flow, charge_E, discharge_E, energy_E, charge_C, discharge_C, energy_C)
     capacity = (
         gen_E = (y, p, k, z, d, t) -> ipp.rho_E_my(p, k, z, d, t) *
@@ -1731,7 +1672,7 @@ function add_upper_primal_feasibility!(
             p == p_star ? capacity_stor_C[y, s, z] : planned_capacity_stor_C(ipp, model_data, y, p, s, z),
     )
     add_dispatch_constraints!(
-        model, ipp, model_data, model_data.index_y, vars, capacity,
+        WMDER_IPP, ipp, model_data, model_data.index_y, vars, capacity,
         (y, z, h, m) -> customers.total_der_capacity_my(cust_year, z, h, m), cust_year, dera_year,
         customers, der_aggregator, green_developer, delta_t; name_suffix = "",
     )
@@ -1743,7 +1684,7 @@ Strong duality: the lower level's primal objective equals its dual objective, wi
 dual × p_star capacity terms replaced by the McCormick product variables (`mce_*`).
 """
 function add_strong_duality!(
-    model, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year,
+    WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year,
 )
     (;
         y_E, y_C, miu, eta, lambda, iota_min, iota_max, psi_E, theta_E_energy,
@@ -1755,12 +1696,12 @@ function add_strong_duality!(
         mce_kappa_E_x_stor_R_p_star, mce_theta_C_energy_x_stor_C_p_star,
         mce_theta_C_discharge_x_stor_C_p_star, mce_theta_C_charge_x_stor_C_p_star,
         mce_pi_C_charge_x_stor_C_p_star, mce_kappa_C_x_stor_C_p_star,
-    ) = registered(model)
+    ) = registered(WMDER_IPP)
     z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
 
     # Only one IPP is supported (#77); see git history for the earlier multi-IPP draft.
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_strong_duality[
             y in model_data.index_y
         ],
@@ -1953,14 +1894,14 @@ function add_strong_duality!(
 end
 
 "Link the cumulative `*_mce` variables to p_star's retirements and builds within the window."
-function add_capacity_linking!(model, ipp, model_data)
+function add_capacity_linking!(WMDER_IPP, ipp, model_data)
     (;
         x_R_mce, x_C_mce, x_stor_R_mce, x_stor_C_mce, x_R_in_window, x_C_in_window,
         x_stor_R_in_window, x_stor_C_in_window,
-    ) = registered(model)
+    ) = registered(WMDER_IPP)
     # linking constraints on total retirement of p_star at year y
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_cumu_R_mce[
             y in model_data.index_y,
             k in ipp.index_k_existing,
@@ -1969,7 +1910,7 @@ function add_capacity_linking!(model, ipp, model_data)
         x_R_mce[y, k, z] == x_R_in_window[y, k, z]
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_stor_cumu_R_mce[
             y in model_data.index_y,
             s in ipp.index_stor_existing,
@@ -1980,7 +1921,7 @@ function add_capacity_linking!(model, ipp, model_data)
 
     # linking constraints on total investment of p_star at year y
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_cumu_C_mce[
             y in model_data.index_y,
             k in ipp.index_k_new,
@@ -1989,7 +1930,7 @@ function add_capacity_linking!(model, ipp, model_data)
         x_C_mce[y, k, z] == x_C_in_window[y, k, z]
     )
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_stor_cumu_C_mce[
             y in model_data.index_y,
             k in ipp.index_stor_new,
@@ -2004,8 +1945,8 @@ end
 The capacity market: in each zone, unforced capacity plus net capacity imports (`flow_cap`)
 covers net load plus the planning reserve (`Eq_xi_cap`), within transmission limits.
 """
-function add_capacity_market_constraints!(model, ipp, model_data, green_developer)
-    (; capacity_E, capacity_C, capacity_stor_E, capacity_stor_C, flow_cap) = registered(model)
+function add_capacity_market_constraints!(WMDER_IPP, ipp, model_data, green_developer)
+    (; capacity_E, capacity_C, capacity_stor_E, capacity_stor_C, flow_cap) = registered(WMDER_IPP)
     z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
 
     # Only one IPP is supported (#77); see git history for the earlier multi-IPP draft.
@@ -2035,13 +1976,13 @@ function add_capacity_market_constraints!(model, ipp, model_data, green_develope
     end
 
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_xi_cap[y in model_data.index_y, z in model_data.index_z],
         planning_reserves_cap(y, z) >= 0
     )
 
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_cap_flow_lower[
             y in model_data.index_y,
             l in ipp.index_l,
@@ -2050,7 +1991,7 @@ function add_capacity_market_constraints!(model, ipp, model_data, green_develope
     )
 
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_cap_flow_upper[
             y in model_data.index_y,
             l in ipp.index_l,
@@ -2061,13 +2002,13 @@ function add_capacity_market_constraints!(model, ipp, model_data, green_develope
 end
 
 "The renewable portfolio standard: RPS generation covers the required share of net load."
-function add_rps_constraint!(model, ipp, model_data, delta_t, constraint_scaling)
-    (; y_E, y_C) = registered(model)
+function add_rps_constraint!(WMDER_IPP, ipp, model_data, delta_t, constraint_scaling)
+    (; y_E, y_C) = registered(WMDER_IPP)
     index_rps_existing = deepcopy(ipp.index_rps)
     push!(index_rps_existing.elements, Symbol("dera_pv"))
 
     @constraint(
-        model,
+        WMDER_IPP,
         Eq_rps[y in model_data.index_y],
         (sum(
             model_data.omega(d) * delta_t * y_E[y, p, rps, z, d, t] for

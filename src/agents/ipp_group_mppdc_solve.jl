@@ -558,74 +558,37 @@ function ipp_cap_save_results(
     Max_Net_Load_my_dict = ipp.Max_Net_Load_my_dict
 
     UCAP_total = make_keyed_array(model_data.index_y)
-    if length(ipp.index_p) >= 2
-        for y in model_data.index_y
-            UCAP_total(y, :) .= 
-                UCAP_p_star(y) +
-                sum(
-                    ipp.capacity_credit_E_my(y, z, k) * (
-                        ipp.x_E_my(p, z, k) - sum(
-                            ipp.x_R_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                            model_data.year(first(model_data.index_y)):model_data.year(y)
-                        ) - ipp.x_R_cumu(p, k, z)
-                    ) for k in ipp.index_k_existing,
-                    p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
-                    z in model_data.index_z
-                ) +
-                sum(
-                    ipp.capacity_credit_C_my(y, z, k) * (
-                        sum(
-                            ipp.x_C_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                            model_data.year(first(model_data.index_y)):model_data.year(y)
-                        ) + ipp.x_C_cumu(p, k, z)
-                    ) for k in ipp.index_k_new,
-                    p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
-                    z in model_data.index_z
-                ) +
-                sum(
-                    ipp.capacity_credit_stor_E_my(y, z, s) * (
-                        ipp.x_stor_E_my(p, z, s) - sum(
-                            ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y)):model_data.year(y)
-                        ) - ipp.x_stor_R_cumu(p, s, z)
-                    ) for s in ipp.index_stor_existing,
-                    p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
-                    z in model_data.index_z
-                ) +
-                sum(
-                    ipp.capacity_credit_stor_C_my(y, z, s) * (
-                        sum(
-                            ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y)):model_data.year(y)
-                        ) + ipp.x_stor_C_cumu(p, s, z)
-                    ) for s in ipp.index_stor_new,
-                    p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
-                    z in model_data.index_z
-                ) +
-                # green technology subscription
-                sum(
-                    ipp.capacity_credit_C_my(y, z, j) * sum(green_developer.green_tech_buildout_my(Symbol(Int(y_symbol)), j, z, h) for y_symbol in
-                    model_data.year(first(model_data.index_y_fix)):model_data.year(y))
-                    for j in green_developer.index_j, (z, h) in model_data.index_z_h_map
-                ) - 
-                # put exogenous export on the supply-side
-                # don't have endogenous export/import because the capacity market clearing here assumes the entire region
-                sum(ipp.eximport_my(y, z, Max_Net_Load_my_dict[y, z][1], Max_Net_Load_my_dict[y, z][2]) for z in model_data.index_z)
-        end
-    else
-        for y in model_data.index_y
-            UCAP_total(y, :) .= 
-                UCAP_p_star(y) +
-                # green technology subscription
-                sum(
-                    ipp.capacity_credit_C_my(y, z, j) * sum(green_developer.green_tech_buildout_my(Symbol(Int(y_symbol)), j, z, h) for y_symbol in
-                    model_data.year(first(model_data.index_y_fix)):model_data.year(y))
-                    for j in green_developer.index_j, (z, h) in model_data.index_z_h_map
-                ) - 
-                # put exogenous export on the supply-side
-                # don't have endogenous export/import because the capacity market clearing here assumes the entire region
-                sum(ipp.eximport_my(y, z, Max_Net_Load_my_dict[y, z][1], Max_Net_Load_my_dict[y, z][2]) for z in model_data.index_z)
-        end
+    for y in model_data.index_y
+        UCAP_total(y, :) .=
+            UCAP_p_star(y) +
+            sum(
+                ipp.capacity_credit_E_my(y, z, k) * planned_capacity_E(ipp, model_data, y, p, k, z)
+                for k in ipp.index_k_existing, p in other_ipps(ipp, p_star), z in model_data.index_z;
+                init = 0.0,
+            ) +
+            sum(
+                ipp.capacity_credit_C_my(y, z, k) * planned_capacity_C(ipp, model_data, y, p, k, z)
+                for k in ipp.index_k_new, p in other_ipps(ipp, p_star), z in model_data.index_z;
+                init = 0.0,
+            ) +
+            sum(
+                ipp.capacity_credit_stor_E_my(y, z, s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z)
+                for s in ipp.index_stor_existing, p in other_ipps(ipp, p_star), z in model_data.index_z;
+                init = 0.0,
+            ) +
+            sum(
+                ipp.capacity_credit_stor_C_my(y, z, s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z)
+                for s in ipp.index_stor_new, p in other_ipps(ipp, p_star), z in model_data.index_z;
+                init = 0.0,
+            ) +
+            # green technology subscription
+            sum(
+                ipp.capacity_credit_C_my(y, z, j) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
+                for j in green_developer.index_j, (z, h) in model_data.index_z_h_map
+            ) -
+            # put exogenous export on the supply-side
+            # don't have endogenous export/import because the capacity market clearing here assumes the entire region
+            sum(ipp.eximport_my(y, z, Max_Net_Load_my_dict[y, z][1], Max_Net_Load_my_dict[y, z][2]) for z in model_data.index_z)
     end
 
     for y in model_data.index_y
