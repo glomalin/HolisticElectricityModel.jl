@@ -1189,8 +1189,6 @@ function add_upper_variables!(model, ipp, p_star, model_data, capacity_bounds)
         kappa_C[model_data.index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
 
-    @variable(model, UCAP_p_star[model_data.index_y])
-
     @variable(
         model,
         flow_cap[model_data.index_y, ipp.index_l]
