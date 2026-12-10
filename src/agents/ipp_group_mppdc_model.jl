@@ -237,34 +237,91 @@ function ipp_cap_lower(
     end
     @objective(MPPDCMER_lower, Min, objective_function_lower)
 
-    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
-
     # Constraints
-    supply_demand_balance_lower =
+    vars = (
+        y_E = y_E_bounds, y_C = y_C_bounds, flow = flow_bounds,
+        charge_E = charge_E_bounds, discharge_E = discharge_E_bounds, energy_E = energy_E_bounds,
+        charge_C = charge_C_bounds, discharge_C = discharge_C_bounds, energy_C = energy_C_bounds,
+    )
+    capacity = (
+        # max to avoid rounding errors
+        gen_E = (y, p, k, z, d, t) -> max(0.0, ipp.rho_E_my(p, k, z, d, t) * (
+            ipp.x_E_my(p, z, k) - sum_since_run_start(ipp.x_R_my, model_data, y, p, k, z)
+        )),
+        gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) * (
+            sum_since_run_start(ipp.x_C_my, model_data, y, p, k, z)
+        ),
+        stor_E = (y, p, s, z) -> ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z),
+        stor_C = (y, p, s, z) -> sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z),
+    )
+    add_dispatch_constraints!(
+        MPPDCMER_lower, ipp, model_data, index_y, vars, capacity,
+        (y, z, h, m) -> customers.total_der_capacity_my_delay_update(y, z, h, m), cust_year, dera_year,
+        customers, der_aggregator, green_developer, delta_t; name_suffix = "_lower",
+    )
+
+    return MPPDCMER_lower
+end
+
+"""
+Add the IPPs' dispatch constraints for `years` to `model`: supply-demand balance, generation and
+transmission limits, and storage operation, for every IPP. The lower level (`name_suffix =
+"_lower"`) and the upper level's primal feasibility (`name_suffix = ""`) both use this, so the two
+copies can't drift apart. They differ only in their inputs:
+
+  - `vars`: the dispatch variables, a NamedTuple with fields `y_E`, `y_C`, `flow`, `charge_E`,
+    `discharge_E`, `energy_E`, `charge_C`, `discharge_C`, `energy_C`.
+  - `capacity`: functions giving what limits dispatch. `gen_E(y, p, k, z, d, t)` and
+    `gen_C(y, p, k, z, d, t)` are the available generation; `stor_E(y, p, s, z)` and
+    `stor_C(y, p, s, z)` are the storage power capacities. In the lower level these are numbers;
+    in the upper level they are p_star's capacity expressions and the other IPPs' numbers.
+  - `der_capacity(y, z, h, m)`: customers' DG capacity in year `y`.
+  - `cust_year`, `dera_year`: the customer and DER aggregator years for the aggregated BTM PV and
+    storage.
+
+Each limit is written `limit - use >= 0`, the sense the McCormick terms' lower-level duals assume.
+"""
+function add_dispatch_constraints!(
+    model, ipp, model_data, years, vars, capacity, der_capacity, cust_year, dera_year,
+    customers, der_aggregator, green_developer, delta_t; name_suffix,
+)
+    (; y_E, y_C, flow) = vars
+    index_z = model_data.index_z
+    index_d = model_data.index_d
+    index_t = model_data.index_t
+    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
+    name(base) = Symbol("Eq_primal_feasible_", base, name_suffix)
+    # the time step before t (within a representative day)
+    prev_t(t) = index_t.elements[findall(x -> x == (model_data.time(t) - delta_t), model_data.time.values)][1]
+
+    supply_demand_balance =
         (y, z, d, t) -> begin
             # bulk generation at time t
-            sum(y_E_bounds[y, p, k, z, d, t] for k in ipp.index_k_existing, p in ipp.index_p) +
-            sum(y_C_bounds[y, p, k, z, d, t] for k in ipp.index_k_new, p in ipp.index_p) -
+            sum(y_E[y, p, k, z, d, t] for k in ipp.index_k_existing, p in ipp.index_p) +
+            sum(y_C[y, p, k, z, d, t] for k in ipp.index_k_new, p in ipp.index_p) -
             # flow out of zone z
-            sum(ipp.trans_topology(l, z) * flow_bounds[y, l, d, t] for l in ipp.index_l) +
+            sum(ipp.trans_topology(l, z) * flow[y, l, d, t] for l in ipp.index_l) +
             # battery discharge
-            sum(discharge_E_bounds[y, p, s, z, d, t] for s in ipp.index_stor_existing, p in ipp.index_p) +
-            sum(discharge_C_bounds[y, p, s, z, d, t] for s in ipp.index_stor_new, p in ipp.index_p) -
+            sum(vars.discharge_E[y, p, s, z, d, t] for s in ipp.index_stor_existing, p in ipp.index_p) +
+            sum(vars.discharge_C[y, p, s, z, d, t] for s in ipp.index_stor_new, p in ipp.index_p) -
             # battery charge
-            sum(charge_E_bounds[y, p, s, z, d, t] for s in ipp.index_stor_existing, p in ipp.index_p) -
-            sum(charge_C_bounds[y, p, s, z, d, t] for s in ipp.index_stor_new, p in ipp.index_p) -
+            sum(vars.charge_E[y, p, s, z, d, t] for s in ipp.index_stor_existing, p in ipp.index_p) -
+            sum(vars.charge_C[y, p, s, z, d, t] for s in ipp.index_stor_new, p in ipp.index_p) -
             # demand at time t
             sum(customers.gamma(z, h) * customers.d_my(y, h, z, d, t) for h in z_to_h_dict[z]) -
             ipp.eximport_my(y, z, d, t) +
             # total DG generation at time t
             sum(
-                customers.rho_DG(h, m, z, d, t) * customers.total_der_capacity_my_delay_update(y, z, h, m) for
+                customers.rho_DG(h, m, z, d, t) * der_capacity(y, z, h, m) for
                 h in z_to_h_dict[z], m in customers.index_m
-            ) * (1 + ipp.loss_dist) - 
-            # remove aggregated behind-the-meter pv/storage generation/consumption since they're front-of-the-meter now
+            ) * (1 + ipp.loss_dist) -
+            # remove aggregated behind-the-meter pv/storage generation/consumption since they're
+            # front-of-the-meter now. total_pv_stor_capacity_my should also be a delayed update
+            # (see der_capacity), but as long as the initial capacity does not change from year to
+            # year over the simulation period this is fine.
             sum(
                 customers.rho_DG(h, m, z, d, t) * der_aggregator.aggregation_level(dera_year, z) *
-                customers.total_pv_stor_capacity_my(cust_year, z, h, m) # this actually needs to be a delayed update as well, but all the if-else in customer_group function makes this difficult. However, as long as the initial capacity does not change year over year for the simulation period this is fine (such as in this case).
+                customers.total_pv_stor_capacity_my(cust_year, z, h, m)
                 for h in z_to_h_dict[z], m in (:BTMStorage, :BTMPV)
             ) * (1 + ipp.loss_dist) +
             # green technology subscription at time t
@@ -274,353 +331,124 @@ function ipp_cap_lower(
             )
         end
 
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_supplydemandbalance_lower[y in index_y, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t],
-        supply_demand_balance_lower(y, z, d, t) == 0
+    model[name("supplydemandbalance")] = @constraint(
+        model,
+        [y in years, z in index_z, d in index_d, t in index_t],
+        supply_demand_balance(y, z, d, t) == 0,
+        base_name = string(name("supplydemandbalance")),
+    )
+    model[name("gen_max_E")] = @constraint(
+        model,
+        [y in years, p in ipp.index_p, k in ipp.index_k_existing, z in index_z, d in index_d, t in index_t],
+        capacity.gen_E(y, p, k, z, d, t) - y_E[y, p, k, z, d, t] >= 0,
+        base_name = string(name("gen_max_E")),
+    )
+    model[name("gen_max_C")] = @constraint(
+        model,
+        [y in years, p in ipp.index_p, k in ipp.index_k_new, z in index_z, d in index_d, t in index_t],
+        capacity.gen_C(y, p, k, z, d, t) - y_C[y, p, k, z, d, t] >= 0,
+        base_name = string(name("gen_max_C")),
+    )
+    model[name("flow_lower")] = @constraint(
+        model,
+        [y in years, l in ipp.index_l, d in index_d, t in index_t],
+        flow[y, l, d, t] - ipp.trans_capacity(l, :min) >= 0,
+        base_name = string(name("flow_lower")),
+    )
+    model[name("flow_upper")] = @constraint(
+        model,
+        [y in years, l in ipp.index_l, d in index_d, t in index_t],
+        ipp.trans_capacity(l, :max) - flow[y, l, d, t] >= 0,
+        base_name = string(name("flow_upper")),
     )
 
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_gen_max_E_lower[
-            y in index_y,
-            p in ipp.index_p,
-            k in ipp.index_k_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        # adding this max to avoid rounding errors
-        max(0.0, ipp.rho_E_my(p, k, z, d, t) * (
-            ipp.x_E_my(p, z, k) - sum_since_run_start(ipp.x_R_my, model_data, y, p, k, z)
-        )) - y_E_bounds[y, p, k, z, d, t] >= 0
+    storage = (
+        (
+            tag = "E", index_s = ipp.index_stor_existing, duration = ipp.stor_duration_existing,
+            rte = ipp.rte_stor_E_my, initial_energy = ipp.initial_energy_existing_my, cap = capacity.stor_E,
+            charge = vars.charge_E, discharge = vars.discharge_E, energy = vars.energy_E,
+        ),
+        (
+            tag = "C", index_s = ipp.index_stor_new, duration = ipp.stor_duration_new,
+            rte = ipp.rte_stor_C_my, initial_energy = ipp.initial_energy_new_my, cap = capacity.stor_C,
+            charge = vars.charge_C, discharge = vars.discharge_C, energy = vars.energy_C,
+        ),
     )
+    for st in storage
+        (; index_s, duration, rte, initial_energy, cap, charge, discharge, energy) = st
+        n(base) = name(replace(base, "#" => st.tag))
+        t_after_first = index_t.elements[2:end]
+        t_first = [index_t.elements[1]]
 
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_gen_max_C_lower[
-            y in index_y,
-            p in ipp.index_p,
-            k in ipp.index_k_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        ipp.rho_C_my(p, k, z, d, t) * (
-            sum_since_run_start(ipp.x_C_my, model_data, y, p, k, z)
-        ) - y_C_bounds[y, p, k, z, d, t] >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_flow_lower_lower[
-            y in index_y,
-            l in ipp.index_l,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        flow_bounds[y, l, d, t] - ipp.trans_capacity(l, :min) >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_flow_upper_lower[
-            y in index_y,
-            l in ipp.index_l,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        ipp.trans_capacity(l, :max) - flow_bounds[y, l, d, t] >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_energy_E_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        energy_E_bounds[y, p, s, z, d, t] == energy_E_bounds[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]] - discharge_E_bounds[y, p, s, z, d, t] / ipp.rte_stor_E_my(y, p, z, s) * delta_t +
-            charge_E_bounds[y, p, s, z, d, t] * delta_t
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_energy_E_0_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        energy_E_bounds[y, p, s, z, d, t] == ipp.initial_energy_existing_my(y, p, s, z, d) - discharge_E_bounds[y, p, s, z, d, t] / ipp.rte_stor_E_my(y, p, z, s) * delta_t +
-            charge_E_bounds[y, p, s, z, d, t] * delta_t
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_energy_upper_bound_E_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        ipp.stor_duration_existing(s) * (
-            ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
-        ) - energy_E_bounds[y, p, s, z, d, t] >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_discharge_upper_bound_E_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        ipp.rte_stor_E_my(y, p, z, s) * (
-            ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
-        ) - discharge_E_bounds[y, p, s, z, d, t] >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_charge_upper_bound_E_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z) - charge_E_bounds[y, p, s, z, d, t] >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_discharge_energy_upper_bound_E_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        energy_E_bounds[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]] >= discharge_E_bounds[y, p, s, z, d, t] * delta_t
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_discharge_energy_upper_bound_E_0_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        ipp.initial_energy_existing_my(y, p, s, z, d) >= discharge_E_bounds[y, p, s, z, d, t] * delta_t
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_charge_energy_upper_bound_E_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        ipp.stor_duration_existing(s) * (
-            ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
-        ) -
-        energy_E_bounds[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]] -
-        charge_E_bounds[y, p, s, z, d, t] * delta_t >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_charge_energy_upper_bound_E_0_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        ipp.stor_duration_existing(s) * (
-            ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
-        ) -
-        ipp.initial_energy_existing_my(y, p, s, z, d) - charge_E_bounds[y, p, s, z, d, t] * delta_t >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_charge_discharge_upper_bound_E_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements,
-        ],
-        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z) - 
-        charge_E_bounds[y, p, s, z, d, t] - discharge_E_bounds[y, p, s, z, d, t] / ipp.rte_stor_E_my(y, p, z, s) >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_energy_C_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        energy_C_bounds[y, p, s, z, d, t] == energy_C_bounds[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]] - discharge_C_bounds[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) * delta_t +
-            charge_C_bounds[y, p, s, z, d, t] * delta_t
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_energy_C_0_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        energy_C_bounds[y, p, s, z, d, t] == ipp.initial_energy_new_my(y, p, s, z, d) - discharge_C_bounds[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) * delta_t +
-            charge_C_bounds[y, p, s, z, d, t] * delta_t
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_energy_upper_bound_C_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        ipp.stor_duration_new(s) * (
-            sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
-        ) - energy_C_bounds[y, p, s, z, d, t] >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_discharge_upper_bound_C_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        ipp.rte_stor_C_my(y, p, z, s) * (
-            sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
-        ) - discharge_C_bounds[y, p, s, z, d, t] >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_charge_upper_bound_C_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z) - charge_C_bounds[y, p, s, z, d, t] >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_discharge_energy_upper_bound_C_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        energy_C_bounds[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]] - discharge_C_bounds[y, p, s, z, d, t] * delta_t >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_discharge_energy_upper_bound_C_0_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        ipp.initial_energy_new_my(y, p, s, z, d) - discharge_C_bounds[y, p, s, z, d, t] * delta_t >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_charge_energy_upper_bound_C_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        ipp.stor_duration_new(s) * (
-            sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
-        ) -
-        energy_C_bounds[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]] -
-        charge_C_bounds[y, p, s, z, d, t] * delta_t >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_charge_energy_upper_bound_C_0_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        ipp.stor_duration_new(s) * (
-            sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
-        ) -
-        ipp.initial_energy_new_my(y, p, s, z, d) - charge_C_bounds[y, p, s, z, d, t] * delta_t >= 0
-    )
-
-    @constraint(
-        MPPDCMER_lower,
-        Eq_primal_feasible_charge_discharge_upper_bound_C_lower[
-            y in index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements,
-        ],
-        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z) - charge_C_bounds[y, p, s, z, d, t] - discharge_C_bounds[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) >= 0
-    )
-
-    return MPPDCMER_lower
+        # stored energy balance
+        model[n("energy_#")] = @constraint(
+            model,
+            [y in years, p in ipp.index_p, s in index_s, z in index_z, d in index_d, t in t_after_first],
+            energy[y, p, s, z, d, t] == energy[y, p, s, z, d, prev_t(t)] - discharge[y, p, s, z, d, t] / rte(y, p, z, s) * delta_t +
+                charge[y, p, s, z, d, t] * delta_t,
+            base_name = string(n("energy_#")),
+        )
+        model[n("energy_#_0")] = @constraint(
+            model,
+            [y in years, p in ipp.index_p, s in index_s, z in index_z, d in index_d, t in t_first],
+            energy[y, p, s, z, d, t] == initial_energy(y, p, s, z, d) - discharge[y, p, s, z, d, t] / rte(y, p, z, s) * delta_t +
+                charge[y, p, s, z, d, t] * delta_t,
+            base_name = string(n("energy_#_0")),
+        )
+        # energy, discharge and charge limits from capacity
+        model[n("energy_upper_bound_#")] = @constraint(
+            model,
+            [y in years, p in ipp.index_p, s in index_s, z in index_z, d in index_d, t in index_t],
+            duration(s) * (cap(y, p, s, z)) - energy[y, p, s, z, d, t] >= 0,
+            base_name = string(n("energy_upper_bound_#")),
+        )
+        model[n("discharge_upper_bound_#")] = @constraint(
+            model,
+            [y in years, p in ipp.index_p, s in index_s, z in index_z, d in index_d, t in index_t],
+            rte(y, p, z, s) * (cap(y, p, s, z)) - discharge[y, p, s, z, d, t] >= 0,
+            base_name = string(n("discharge_upper_bound_#")),
+        )
+        model[n("charge_upper_bound_#")] = @constraint(
+            model,
+            [y in years, p in ipp.index_p, s in index_s, z in index_z, d in index_d, t in index_t],
+            cap(y, p, s, z) - charge[y, p, s, z, d, t] >= 0,
+            base_name = string(n("charge_upper_bound_#")),
+        )
+        # discharge limited by the energy stored at the end of the previous time step
+        model[n("discharge_energy_upper_bound_#")] = @constraint(
+            model,
+            [y in years, p in ipp.index_p, s in index_s, z in index_z, d in index_d, t in t_after_first],
+            energy[y, p, s, z, d, prev_t(t)] - discharge[y, p, s, z, d, t] * delta_t >= 0,
+            base_name = string(n("discharge_energy_upper_bound_#")),
+        )
+        model[n("discharge_energy_upper_bound_#_0")] = @constraint(
+            model,
+            [y in years, p in ipp.index_p, s in index_s, z in index_z, d in index_d, t in t_first],
+            initial_energy(y, p, s, z, d) - discharge[y, p, s, z, d, t] * delta_t >= 0,
+            base_name = string(n("discharge_energy_upper_bound_#_0")),
+        )
+        # charge limited by the room left at the end of the previous time step
+        model[n("charge_energy_upper_bound_#")] = @constraint(
+            model,
+            [y in years, p in ipp.index_p, s in index_s, z in index_z, d in index_d, t in t_after_first],
+            duration(s) * (cap(y, p, s, z)) - energy[y, p, s, z, d, prev_t(t)] - charge[y, p, s, z, d, t] * delta_t >= 0,
+            base_name = string(n("charge_energy_upper_bound_#")),
+        )
+        model[n("charge_energy_upper_bound_#_0")] = @constraint(
+            model,
+            [y in years, p in ipp.index_p, s in index_s, z in index_z, d in index_d, t in t_first],
+            duration(s) * (cap(y, p, s, z)) - initial_energy(y, p, s, z, d) - charge[y, p, s, z, d, t] * delta_t >= 0,
+            base_name = string(n("charge_energy_upper_bound_#_0")),
+        )
+        # charge and discharge together within power capacity
+        model[n("charge_discharge_upper_bound_#")] = @constraint(
+            model,
+            [y in years, p in ipp.index_p, s in index_s, z in index_z, d in index_d, t in index_t.elements],
+            cap(y, p, s, z) - charge[y, p, s, z, d, t] - discharge[y, p, s, z, d, t] / rte(y, p, z, s) >= 0,
+            base_name = string(n("charge_discharge_upper_bound_#")),
+        )
+    end
+    return
 end
 
 """
@@ -1848,558 +1676,27 @@ function ipp_cap_upper(
         - psi_C[y, p, s, z, d, t] + theta_C_energy[y, p, s, z, d, t] >= 0
     )
 
-    # primal feasible constraints
-    supply_demand_balance =
-        (y, z, d, t) -> begin
-            # bulk generation at time t
-            sum(y_E[y, p, k, z, d, t] for k in ipp.index_k_existing, p in ipp.index_p) +
-            sum(y_C[y, p, k, z, d, t] for k in ipp.index_k_new, p in ipp.index_p) -
-            # flow out of zone z
-            sum(ipp.trans_topology(l, z) * flow[y, l, d, t] for l in ipp.index_l) +
-            # battery discharge
-            sum(discharge_E[y, p, s, z, d, t] for s in ipp.index_stor_existing, p in ipp.index_p) +
-            sum(discharge_C[y, p, s, z, d, t] for s in ipp.index_stor_new, p in ipp.index_p) -
-            # battery charge
-            sum(charge_E[y, p, s, z, d, t] for s in ipp.index_stor_existing, p in ipp.index_p) -
-            sum(charge_C[y, p, s, z, d, t] for s in ipp.index_stor_new, p in ipp.index_p) -
-            # demand at time t
-            sum(customers.gamma(z, h) * customers.d_my(y, h, z, d, t) for h in z_to_h_dict[z]) - ipp.eximport_my(y, z, d, t) +
-            # total DG generation at time t
-            sum(
-                customers.rho_DG(h, m, z, d, t) * customers.total_der_capacity_my(cust_year, z, h, m) for
-                h in z_to_h_dict[z], m in customers.index_m
-            ) * (1 + ipp.loss_dist) -
-            # remove aggregated behind-the-meter pv/storage generation/consumption since they're front-of-the-meter now
-            sum(
-                customers.rho_DG(h, m, z, d, t) * der_aggregator.aggregation_level(dera_year, z) *
-                customers.total_pv_stor_capacity_my(cust_year, z, h, m) for h in z_to_h_dict[z], m in (:BTMStorage, :BTMPV)
-            ) * (1 + ipp.loss_dist) +
-            # green technology subscription at time t
-            sum(
-                ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
-                for j in green_developer.index_j, h in z_to_h_dict[z]
-            )
-        end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_supplydemandbalance[y in model_data.index_y, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t],
-        supply_demand_balance(y, z, d, t) == 0
+    # primal feasible constraints: p_star's capacities are its variables, other IPPs' their plans
+    vars = (
+        y_E = y_E, y_C = y_C, flow = flow,
+        charge_E = charge_E, discharge_E = discharge_E, energy_E = energy_E,
+        charge_C = charge_C, discharge_C = discharge_C, energy_C = energy_C,
     )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_gen_max_E[
-            y in model_data.index_y,
-            k in ipp.index_k_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        ipp.rho_E_my(p_star, k, z, d, t) * capacity_E[y, k, z] - y_E[y, p_star, k, z, d, t] >= 0
+    capacity = (
+        gen_E = (y, p, k, z, d, t) -> ipp.rho_E_my(p, k, z, d, t) *
+            (p == p_star ? capacity_E[y, k, z] : planned_capacity_E(ipp, model_data, y, p, k, z)),
+        gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) *
+            (p == p_star ? capacity_C[y, k, z] : planned_capacity_C(ipp, model_data, y, p, k, z)),
+        stor_E = (y, p, s, z) ->
+            p == p_star ? capacity_stor_E[y, s, z] : planned_capacity_stor_E(ipp, model_data, y, p, s, z),
+        stor_C = (y, p, s, z) ->
+            p == p_star ? capacity_stor_C[y, s, z] : planned_capacity_stor_C(ipp, model_data, y, p, s, z),
     )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_other_gen_max_E[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                k in ipp.index_k_existing,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t,
-            ],
-            ipp.rho_E_my(p, k, z, d, t) * planned_capacity_E(ipp, model_data, y, p, k, z) - y_E[y, p, k, z, d, t] >= 0
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_gen_max_C[
-            y in model_data.index_y,
-            k in ipp.index_k_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        ipp.rho_C_my(p_star, k, z, d, t) * capacity_C[y, k, z] - y_C[y, p_star, k, z, d, t] >= 0
+    add_dispatch_constraints!(
+        WMDER_IPP, ipp, model_data, model_data.index_y, vars, capacity,
+        (y, z, h, m) -> customers.total_der_capacity_my(cust_year, z, h, m), cust_year, dera_year,
+        customers, der_aggregator, green_developer, delta_t; name_suffix = "",
     )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_other_gen_max_C[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                k in ipp.index_k_new,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t,
-            ],
-            ipp.rho_C_my(p, k, z, d, t) * planned_capacity_C(ipp, model_data, y, p, k, z) - y_C[y, p, k, z, d, t] >= 0
-        )
-    end
-    
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_flow_lower[
-            y in model_data.index_y,
-            l in ipp.index_l,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        flow[y, l, d, t] - ipp.trans_capacity(l, :min) >= 0
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_flow_upper[
-            y in model_data.index_y,
-            l in ipp.index_l,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        flow[y, l, d, t] - ipp.trans_capacity(l, :max) <= 0
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_energy_E[
-            y in model_data.index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        energy_E[y, p, s, z, d, t] == energy_E[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]] - discharge_E[y, p, s, z, d, t] / ipp.rte_stor_E_my(y, p, z, s) * delta_t +
-            charge_E[y, p, s, z, d, t] * delta_t
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_energy_E_0[
-            y in model_data.index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        energy_E[y, p, s, z, d, t] == ipp.initial_energy_existing_my(y, p, s, z, d) - discharge_E[y, p, s, z, d, t] / ipp.rte_stor_E_my(y, p, z, s) * delta_t +
-            charge_E[y, p, s, z, d, t] * delta_t
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_energy_upper_bound_E[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        energy_E[y, p_star, s, z, d, t] <= ipp.stor_duration_existing(s) * capacity_stor_E[y, s, z]
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_energy_upper_bound_other_E[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_existing,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t,
-            ],
-            energy_E[y, p, s, z, d, t] <= ipp.stor_duration_existing(s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z)
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_discharge_upper_bound_E[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        discharge_E[y, p_star, s, z, d, t] <= ipp.rte_stor_E_my(y, p_star, z, s) * capacity_stor_E[y, s, z]
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_discharge_upper_bound_other_E[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_existing,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t,
-            ],
-            discharge_E[y, p, s, z, d, t] <= ipp.rte_stor_E_my(y, p, z, s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z)
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_charge_upper_bound_E[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        charge_E[y, p_star, s, z, d, t] <= 
-            capacity_stor_E[y, s, z]
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_charge_upper_bound_other_E[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_existing,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t,
-            ],
-            charge_E[y, p, s, z, d, t] <= 
-                planned_capacity_stor_E(ipp, model_data, y, p, s, z)
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_discharge_energy_upper_bound_E[
-            y in model_data.index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        discharge_E[y, p, s, z, d, t] * delta_t <= 
-        energy_E[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]]
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_discharge_energy_upper_bound_E_0[
-            y in model_data.index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        discharge_E[y, p, s, z, d, t] * delta_t <= 
-        ipp.initial_energy_existing_my(y, p, s, z, d)
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_charge_energy_upper_bound_E[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        charge_E[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_existing(s) * capacity_stor_E[y, s, z] -
-        energy_E[y, p_star, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]]
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_charge_energy_upper_bound_other_E[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_existing,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t.elements[2:end],
-            ],
-            charge_E[y, p, s, z, d, t] * delta_t <= ipp.stor_duration_existing(s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z) -
-            energy_E[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]]
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_charge_energy_upper_bound_E_0[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        charge_E[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_existing(s) * capacity_stor_E[y, s, z] -
-        ipp.initial_energy_existing_my(y, p_star, s, z, d)
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_charge_energy_upper_bound_other_E_0[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_existing,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in [model_data.index_t.elements[1]],
-            ],
-            charge_E[y, p, s, z, d, t] * delta_t <= ipp.stor_duration_existing(s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z) -
-            ipp.initial_energy_existing_my(y, p, s, z, d)
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_charge_discharge_upper_bound_E[
-            y in model_data.index_y,
-            s in ipp.index_stor_existing,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements,
-        ],
-        charge_E[y, p_star, s, z, d, t] + discharge_E[y, p_star, s, z, d, t] / ipp.rte_stor_E_my(y, p_star, z, s) <= 
-            capacity_stor_E[y, s, z]
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_charge_discharge_upper_bound_other_E[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_existing,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t.elements,
-            ],
-            charge_E[y, p, s, z, d, t] + discharge_E[y, p, s, z, d, t] / ipp.rte_stor_E_my(y, p, z, s) <= 
-                planned_capacity_stor_E(ipp, model_data, y, p, s, z)
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_energy_C[
-            y in model_data.index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        energy_C[y, p, s, z, d, t] == energy_C[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]] - discharge_C[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) * delta_t +
-            charge_C[y, p, s, z, d, t] * delta_t
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_energy_C_0[
-            y in model_data.index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        energy_C[y, p, s, z, d, t] == ipp.initial_energy_new_my(y, p, s, z, d) - discharge_C[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) * delta_t +
-            charge_C[y, p, s, z, d, t] * delta_t
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_energy_upper_bound_C[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        energy_C[y, p_star, s, z, d, t] <= ipp.stor_duration_new(s) * capacity_stor_C[y, s, z]
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_energy_upper_bound_other_C[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_new,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t,
-            ],
-            energy_C[y, p, s, z, d, t] <= ipp.stor_duration_new(s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z)
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_discharge_upper_bound_C[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        discharge_C[y, p_star, s, z, d, t] <= ipp.rte_stor_C_my(y, p_star, z, s) * capacity_stor_C[y, s, z]
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_discharge_upper_bound_other_C[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_new,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t,
-            ],
-            discharge_C[y, p, s, z, d, t] <= ipp.rte_stor_C_my(y, p, z, s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z)
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_charge_upper_bound_C[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t,
-        ],
-        charge_C[y, p_star, s, z, d, t] <= 
-            capacity_stor_C[y, s, z]
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_charge_upper_bound_other_C[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_new,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t,
-            ],
-            charge_C[y, p, s, z, d, t] <= 
-                planned_capacity_stor_C(ipp, model_data, y, p, s, z)
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_discharge_energy_upper_bound_C[
-            y in model_data.index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        discharge_C[y, p, s, z, d, t] * delta_t <= 
-        energy_C[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]]
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_discharge_energy_upper_bound_C_0[
-            y in model_data.index_y,
-            p in ipp.index_p,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        discharge_C[y, p, s, z, d, t] * delta_t <= 
-        ipp.initial_energy_new_my(y, p, s, z, d)
-    )
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_charge_energy_upper_bound_C[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements[2:end],
-        ],
-        charge_C[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_new(s) * capacity_stor_C[y, s, z] -
-        energy_C[y, p_star, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]]
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_charge_energy_upper_bound_other_C[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_new,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t.elements[2:end],
-            ],
-            charge_C[y, p, s, z, d, t] * delta_t <= ipp.stor_duration_new(s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z) -
-            energy_C[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]]
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_charge_energy_upper_bound_C_0[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in [model_data.index_t.elements[1]],
-        ],
-        charge_C[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_new(s) * capacity_stor_C[y, s, z] -
-        ipp.initial_energy_new_my(y, p_star, s, z, d)
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_charge_energy_upper_bound_other_C_0[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_new,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in [model_data.index_t.elements[1]],
-            ],
-            charge_C[y, p, s, z, d, t] * delta_t <= ipp.stor_duration_new(s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z) -
-            ipp.initial_energy_new_my(y, p, s, z, d)
-        )
-    end
-
-    @constraint(
-        WMDER_IPP,
-        Eq_primal_feasible_charge_discharge_upper_bound_C[
-            y in model_data.index_y,
-            s in ipp.index_stor_new,
-            z in model_data.index_z,
-            d in model_data.index_d,
-            t in model_data.index_t.elements,
-        ],
-        charge_C[y, p_star, s, z, d, t] + discharge_C[y, p_star, s, z, d, t] / ipp.rte_stor_C_my(y, p_star, z, s) <= 
-            capacity_stor_C[y, s, z]
-    )
-    if length(ipp.index_p) >= 2
-        @constraint(
-            WMDER_IPP,
-            Eq_primal_feasible_charge_discharge_upper_bound_other_C[
-                y in model_data.index_y,
-                p in filter(x -> x != p_star, ipp.index_p.elements),
-                s in ipp.index_stor_new,
-                z in model_data.index_z,
-                d in model_data.index_d,
-                t in model_data.index_t.elements,
-            ],
-            charge_C[y, p, s, z, d, t] + discharge_C[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) <= 
-                planned_capacity_stor_C(ipp, model_data, y, p, s, z)
-        )
-    end
 
     # strong-duality constraints
     if length(ipp.index_p) >= 2
