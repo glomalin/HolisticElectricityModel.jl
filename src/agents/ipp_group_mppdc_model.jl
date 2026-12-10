@@ -134,6 +134,14 @@ function get_index_y(ipp, model_data, window_length)
     return [Symbol(Int(yr)) for yr in current_year:(current_year + window_length - 1)]
 end
 
+"Sum of `param(year, idx...)` over the years of the current window up to and including `y`."
+sum_over_window(param, model_data, y, idx...) =
+    sum(param(Symbol(Int(yr)), idx...) for yr in model_data.year(first(model_data.index_y)):model_data.year(y))
+
+"Sum of `param(year, idx...)` over the years from the first year of the run up to and including `y`."
+sum_since_run_start(param, model_data, y, idx...) =
+    sum(param(Symbol(Int(yr)), idx...) for yr in model_data.year(first(model_data.index_y_fix)):model_data.year(y))
+
 """
 Lower level optimization results are used to set variable bounds for McCormick-envelope Relaxation
 """
@@ -243,8 +251,7 @@ function ipp_cap_lower(
             ) * (1 + ipp.loss_dist) +
             # green technology subscription at time t
             sum(
-                ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * sum(green_developer.green_tech_buildout_my(Symbol(Int(y_symbol)), j, z, h) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y))
+                ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * sum_since_run_start(green_developer.green_tech_buildout_my, model_data, y, j, z, h)
                 for j in green_developer.index_j, h in z_to_h_dict[z]
             )
         end
@@ -267,10 +274,7 @@ function ipp_cap_lower(
         ],
         # adding this max to avoid rounding errors
         max(0.0, ipp.rho_E_my(p, k, z, d, t) * (
-            ipp.x_E_my(p, z, k) - sum(
-                ipp.x_R_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-            )
+            ipp.x_E_my(p, z, k) - sum_since_run_start(ipp.x_R_my, model_data, y, p, k, z)
         )) - y_E_bounds[y, p, k, z, d, t] >= 0
     )
 
@@ -285,10 +289,7 @@ function ipp_cap_lower(
             t in model_data.index_t,
         ],
         ipp.rho_C_my(p, k, z, d, t) * (
-            sum(
-                ipp.x_C_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-            )
+            sum_since_run_start(ipp.x_C_my, model_data, y, p, k, z)
         ) - y_C_bounds[y, p, k, z, d, t] >= 0
     )
 
@@ -353,10 +354,7 @@ function ipp_cap_lower(
             t in model_data.index_t,
         ],
         ipp.stor_duration_existing(s) * (
-            ipp.x_stor_E_my(p, z, s) - sum(
-                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-            )
+            ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
         ) - energy_E_bounds[y, p, s, z, d, t] >= 0
     )
 
@@ -371,10 +369,7 @@ function ipp_cap_lower(
             t in model_data.index_t,
         ],
         ipp.rte_stor_E_my(y, p, z, s) * (
-            ipp.x_stor_E_my(p, z, s) - sum(
-                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-            )
+            ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
         ) - discharge_E_bounds[y, p, s, z, d, t] >= 0
     )
 
@@ -388,10 +383,7 @@ function ipp_cap_lower(
             d in model_data.index_d,
             t in model_data.index_t,
         ],
-        ipp.x_stor_E_my(p, z, s) - sum(
-            ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-        ) - charge_E_bounds[y, p, s, z, d, t] >= 0
+        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z) - charge_E_bounds[y, p, s, z, d, t] >= 0
     )
 
     @constraint(
@@ -431,10 +423,7 @@ function ipp_cap_lower(
             t in model_data.index_t.elements[2:end],
         ],
         ipp.stor_duration_existing(s) * (
-            ipp.x_stor_E_my(p, z, s) - sum(
-                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-            )
+            ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
         ) -
         energy_E_bounds[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]] -
         charge_E_bounds[y, p, s, z, d, t] * delta_t >= 0
@@ -451,10 +440,7 @@ function ipp_cap_lower(
             t in [model_data.index_t.elements[1]],
         ],
         ipp.stor_duration_existing(s) * (
-            ipp.x_stor_E_my(p, z, s) - sum(
-                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-            )
+            ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
         ) -
         ipp.initial_energy_existing_my(y, p, s, z, d) - charge_E_bounds[y, p, s, z, d, t] * delta_t >= 0
     )
@@ -469,10 +455,7 @@ function ipp_cap_lower(
             d in model_data.index_d,
             t in model_data.index_t.elements,
         ],
-        ipp.x_stor_E_my(p, z, s) - sum(
-                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-        ) - 
+        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z) - 
         charge_E_bounds[y, p, s, z, d, t] - discharge_E_bounds[y, p, s, z, d, t] / ipp.rte_stor_E_my(y, p, z, s) >= 0
     )
 
@@ -515,10 +498,7 @@ function ipp_cap_lower(
             t in model_data.index_t,
         ],
         ipp.stor_duration_new(s) * (
-            sum(
-                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-            )
+            sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
         ) - energy_C_bounds[y, p, s, z, d, t] >= 0
     )
 
@@ -533,10 +513,7 @@ function ipp_cap_lower(
             t in model_data.index_t,
         ],
         ipp.rte_stor_C_my(y, p, z, s) * (
-            sum(
-                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-            )
+            sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
         ) - discharge_C_bounds[y, p, s, z, d, t] >= 0
     )
 
@@ -550,10 +527,7 @@ function ipp_cap_lower(
             d in model_data.index_d,
             t in model_data.index_t,
         ],
-        sum(
-            ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-        ) - charge_C_bounds[y, p, s, z, d, t] >= 0
+        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z) - charge_C_bounds[y, p, s, z, d, t] >= 0
     )
 
     @constraint(
@@ -593,10 +567,7 @@ function ipp_cap_lower(
             t in model_data.index_t.elements[2:end],
         ],
         ipp.stor_duration_new(s) * (
-            sum(
-                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-            )
+            sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
         ) -
         energy_C_bounds[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]] -
         charge_C_bounds[y, p, s, z, d, t] * delta_t >= 0
@@ -613,10 +584,7 @@ function ipp_cap_lower(
             t in [model_data.index_t.elements[1]],
         ],
         ipp.stor_duration_new(s) * (
-            sum(
-                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-            )
+            sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
         ) -
         ipp.initial_energy_new_my(y, p, s, z, d) - charge_C_bounds[y, p, s, z, d, t] * delta_t >= 0
     )
@@ -631,10 +599,7 @@ function ipp_cap_lower(
             d in model_data.index_d,
             t in model_data.index_t.elements,
         ],
-        sum(
-            ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-        ) - charge_C_bounds[y, p, s, z, d, t] - discharge_C_bounds[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) >= 0
+        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z) - charge_C_bounds[y, p, s, z, d, t] - discharge_C_bounds[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) >= 0
     )
 
     return MPPDCMER_lower
@@ -765,8 +730,7 @@ function ipp_cap_lower_dual(
                     ) * (1 + ipp.loss_dist) -
                     # green technology subscription at time t
                     sum(
-                        ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * sum(green_developer.green_tech_buildout_my(Symbol(Int(y_symbol)), j, z, h) for y_symbol in
-                        model_data.year(first(model_data.index_y_fix)):model_data.year(y))
+                        ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * sum_since_run_start(green_developer.green_tech_buildout_my, model_data, y, j, z, h)
                         for j in green_developer.index_j, h in z_to_h_dict[z]
                     )
                 ) for z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
@@ -776,10 +740,7 @@ function ipp_cap_lower_dual(
                     eta_lower[y, p, k, z, d, t] *
                     # adding this max to avoid rounding errors
                     max(0.0, ipp.rho_E_my(p, k, z, d, t) * (
-                        ipp.x_E_my(p, z, k) - sum(
-                            ipp.x_R_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        ipp.x_E_my(p, z, k) - sum_since_run_start(ipp.x_R_my, model_data, y, p, k, z)
                     )) for p in ipp.index_p, k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
@@ -787,10 +748,7 @@ function ipp_cap_lower_dual(
                 sum(
                     lambda_lower[y, p, k, z, d, t] *
                     ipp.rho_C_my(p, k, z, d, t) * (
-                        sum(
-                            ipp.x_C_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        sum_since_run_start(ipp.x_C_my, model_data, y, p, k, z)
                     ) for p in ipp.index_p, k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) + 
@@ -802,10 +760,7 @@ function ipp_cap_lower_dual(
                 sum(
                     theta_E_energy_lower[y, p, s, z, d, t] *
                     ipp.stor_duration_existing(s) * (
-                        ipp.x_stor_E_my(p, z, s) - sum(
-                            ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
                     ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
@@ -813,10 +768,7 @@ function ipp_cap_lower_dual(
                 sum(
                     theta_E_discharge_lower[y, p, s, z, d, t] *
                     ipp.rte_stor_E_my(y, p, z, s) * (
-                        ipp.x_stor_E_my(p, z, s) - sum(
-                            ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
                     ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
@@ -824,10 +776,7 @@ function ipp_cap_lower_dual(
                 sum(
                     theta_E_charge_lower[y, p, s, z, d, t] *
                     (
-                        ipp.x_stor_E_my(p, z, s) - sum(
-                            ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
                     ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
@@ -835,10 +784,7 @@ function ipp_cap_lower_dual(
                 sum(
                     pi_E_charge_lower[y, p, s, z, d, t] *
                     ipp.stor_duration_existing(s) * (
-                        ipp.x_stor_E_my(p, z, s) - sum(
-                            ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
                     ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
@@ -846,10 +792,7 @@ function ipp_cap_lower_dual(
                 sum(
                     kappa_E_lower[y, p, s, z, d, t] *
                     (
-                        ipp.x_stor_E_my(p, z, s) - sum(
-                            ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
                     ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
@@ -857,10 +800,7 @@ function ipp_cap_lower_dual(
                 sum(
                     theta_C_energy_lower[y, p, s, z, d, t] *
                     ipp.stor_duration_new(s) * (
-                        sum(
-                            ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
                     )
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
@@ -869,10 +809,7 @@ function ipp_cap_lower_dual(
                 sum(
                     theta_C_discharge_lower[y, p, s, z, d, t] *
                     ipp.rte_stor_C_my(y, p, z, s) * (
-                        sum(
-                            ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
                     ) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
@@ -880,10 +817,7 @@ function ipp_cap_lower_dual(
             (
                 sum(
                     theta_C_charge_lower[y, p, s, z, d, t] * (
-                        sum(
-                            ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
                     ) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
@@ -892,10 +826,7 @@ function ipp_cap_lower_dual(
                 sum(
                     pi_C_charge_lower[y, p, s, z, d, t] *
                     ipp.stor_duration_new(s) * (
-                        sum(
-                            ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
                     ) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
@@ -903,10 +834,7 @@ function ipp_cap_lower_dual(
             (
                 sum(
                     kappa_C_lower[y, p, s, z, d, t] * (
-                        sum(
-                            ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y)
-                        )
+                        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
                     ) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
@@ -1164,6 +1092,51 @@ function ipp_cap_upper(
     @variable(WMDER_IPP, x_stor_C[model_data.index_y, ipp.index_stor_new, model_data.index_z] >= 0)
     @variable(WMDER_IPP, x_stor_R[model_data.index_y, ipp.index_stor_existing, model_data.index_z] >= 0)
 
+    # p_star's retirements and builds within the window up to year y
+    window_through(y) = model_data.year(first(model_data.index_y)):model_data.year(y)
+    @expression(
+        WMDER_IPP,
+        cumu_x_R[y in model_data.index_y, k in ipp.index_k_existing, z in model_data.index_z],
+        sum(x_R[Symbol(Int(yr)), k, z] for yr in window_through(y))
+    )
+    @expression(
+        WMDER_IPP,
+        cumu_x_C[y in model_data.index_y, k in ipp.index_k_new, z in model_data.index_z],
+        sum(x_C[Symbol(Int(yr)), k, z] for yr in window_through(y))
+    )
+    @expression(
+        WMDER_IPP,
+        cumu_x_stor_R[y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z],
+        sum(x_stor_R[Symbol(Int(yr)), s, z] for yr in window_through(y))
+    )
+    @expression(
+        WMDER_IPP,
+        cumu_x_stor_C[y in model_data.index_y, s in ipp.index_stor_new, z in model_data.index_z],
+        sum(x_stor_C[Symbol(Int(yr)), s, z] for yr in window_through(y))
+    )
+    # p_star's capacity in year y: existing capacity less retirements before and within the window,
+    # and new capacity built before and within the window
+    @expression(
+        WMDER_IPP,
+        capacity_E[y in model_data.index_y, k in ipp.index_k_existing, z in model_data.index_z],
+        ipp.x_E_my(p_star, z, k) - cumu_x_R[y, k, z] - ipp.x_R_cumu(p_star, k, z)
+    )
+    @expression(
+        WMDER_IPP,
+        capacity_C[y in model_data.index_y, k in ipp.index_k_new, z in model_data.index_z],
+        cumu_x_C[y, k, z] + ipp.x_C_cumu(p_star, k, z)
+    )
+    @expression(
+        WMDER_IPP,
+        capacity_stor_E[y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z],
+        ipp.x_stor_E_my(p_star, z, s) - cumu_x_stor_R[y, s, z] - ipp.x_stor_R_cumu(p_star, s, z)
+    )
+    @expression(
+        WMDER_IPP,
+        capacity_stor_C[y in model_data.index_y, s in ipp.index_stor_new, z in model_data.index_z],
+        cumu_x_stor_C[y, s, z] + ipp.x_stor_C_cumu(p_star, s, z)
+    )
+
     @variable(
         WMDER_IPP,
         y_E[model_data.index_y, ipp.index_p, ipp.index_k_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
@@ -1414,33 +1387,13 @@ function ipp_cap_upper(
     UCAP_p_star =
         y -> begin
             sum(
-                ipp.capacity_credit_E_my(y, z, k) * (
-                    ipp.x_E_my(p_star, z, k) - sum(
-                        x_R[Symbol(Int(y_symbol)), k, z] for y_symbol in
-                        model_data.year(first(model_data.index_y)):model_data.year(y)
-                    ) - ipp.x_R_cumu(p_star, k, z)
-                ) for k in ipp.index_k_existing, z in model_data.index_z
+                ipp.capacity_credit_E_my(y, z, k) * capacity_E[y, k, z] for k in ipp.index_k_existing, z in model_data.index_z
             ) + sum(
-                ipp.capacity_credit_C_my(y, z, k) * (
-                    sum(
-                        x_C[Symbol(Int(y_symbol)), k, z] for y_symbol in
-                        model_data.year(first(model_data.index_y)):model_data.year(y)
-                    ) + ipp.x_C_cumu(p_star, k, z)
-                ) for k in ipp.index_k_new, z in model_data.index_z
+                ipp.capacity_credit_C_my(y, z, k) * capacity_C[y, k, z] for k in ipp.index_k_new, z in model_data.index_z
             ) + sum(
-                ipp.capacity_credit_stor_E_my(y, z, s) * (
-                    ipp.x_stor_E_my(p_star, z, s) - sum(
-                        x_stor_R[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                        model_data.year(first(model_data.index_y)):model_data.year(y)
-                    ) - ipp.x_stor_R_cumu(p_star, s, z)
-                ) for s in ipp.index_stor_existing, z in model_data.index_z
+                ipp.capacity_credit_stor_E_my(y, z, s) * capacity_stor_E[y, s, z] for s in ipp.index_stor_existing, z in model_data.index_z
             ) + sum(
-                ipp.capacity_credit_stor_C_my(y, z, s) * (
-                    sum(
-                        x_stor_C[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                        model_data.year(first(model_data.index_y)):model_data.year(y)
-                    ) + ipp.x_stor_C_cumu(p_star, s, z)
-                ) for s in ipp.index_stor_new, z in model_data.index_z
+                ipp.capacity_credit_stor_C_my(y, z, s) * capacity_stor_C[y, s, z] for s in ipp.index_stor_new, z in model_data.index_z
             )
         end
 
@@ -1451,48 +1404,35 @@ function ipp_cap_upper(
                 UCAP_p_star(y) +
                 sum(
                     ipp.capacity_credit_E_my(y, z, k) * (
-                        ipp.x_E_my(p, z, k) - sum(
-                            ipp.x_R_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                            model_data.year(first(model_data.index_y)):model_data.year(y)
-                        ) - ipp.x_R_cumu(p, k, z)
+                        ipp.x_E_my(p, z, k) - sum_over_window(ipp.x_R_my, model_data, y, p, k, z) - ipp.x_R_cumu(p, k, z)
                     ) for k in ipp.index_k_existing,
                     p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
                     z in model_data.index_z
                 ) +
                 sum(
                     ipp.capacity_credit_C_my(y, z, k) * (
-                        sum(
-                            ipp.x_C_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                            model_data.year(first(model_data.index_y)):model_data.year(y)
-                        ) + ipp.x_C_cumu(p, k, z)
+                        sum_over_window(ipp.x_C_my, model_data, y, p, k, z) + ipp.x_C_cumu(p, k, z)
                     ) for k in ipp.index_k_new,
                     p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
                     z in model_data.index_z
                 ) +
                 sum(
                     ipp.capacity_credit_stor_E_my(y, z, s) * (
-                        ipp.x_stor_E_my(p, z, s) - sum(
-                            ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y)):model_data.year(y)
-                        ) - ipp.x_stor_R_cumu(p, s, z)
+                        ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
                     ) for s in ipp.index_stor_existing,
                     p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
                     z in model_data.index_z
                 ) +
                 sum(
                     ipp.capacity_credit_stor_C_my(y, z, s) * (
-                        sum(
-                            ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                            model_data.year(first(model_data.index_y)):model_data.year(y)
-                        ) + ipp.x_stor_C_cumu(p, s, z)
+                        sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
                     ) for s in ipp.index_stor_new,
                     p in ipp.index_p(Not(findall(x -> x == p_star, ipp.index_p))), 
                     z in model_data.index_z
                 ) +
                 # green technology subscription
                 sum(
-                    ipp.capacity_credit_C_my(y, z, j) * sum(green_developer.green_tech_buildout_my(Symbol(Int(y_symbol)), j, z, h) for y_symbol in
-                    model_data.year(first(model_data.index_y_fix)):model_data.year(y))
+                    ipp.capacity_credit_C_my(y, z, j) * sum_since_run_start(green_developer.green_tech_buildout_my, model_data, y, j, z, h)
                     for j in green_developer.index_j, (z, h) in model_data.index_z_h_map
                 ) - 
                 # put exogenous export on the supply-side
@@ -1504,8 +1444,7 @@ function ipp_cap_upper(
             UCAP_p_star(y) +
             # green technology subscription
             sum(
-                ipp.capacity_credit_C_my(y, z, j) * sum(green_developer.green_tech_buildout_my(Symbol(Int(y_symbol)), j, z, h) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y))
+                ipp.capacity_credit_C_my(y, z, j) * sum_since_run_start(green_developer.green_tech_buildout_my, model_data, y, j, z, h)
                 for j in green_developer.index_j, (z, h) in model_data.index_z_h_map
             ) - 
             # put exogenous export on the supply-side
@@ -1527,10 +1466,7 @@ function ipp_cap_upper(
             #   fom * (cap exist - cap retiring) for gen type
             ipp.pvf_onm(y, p_star) * sum(
                 ipp.fom_E_my(y, p_star, z, k) * (
-                    - sum(
-                        x_R[Symbol(Int(y_symbol)), k, z] for y_symbol in
-                        model_data.year(first(model_data.index_y)):model_data.year(y)
-                    )
+                    - cumu_x_R[y, k, z]
                 ) for k in ipp.index_k_existing, z in model_data.index_z
             ) -
             # fixed costs
@@ -1552,10 +1488,7 @@ function ipp_cap_upper(
             #   fom * (cap exist - cap retiring) for stor type
             ipp.pvf_onm(y, p_star) * sum(
                 ipp.fom_stor_E_my(y, p_star, z, s) * (
-                    - sum(
-                        x_stor_R[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                        model_data.year(first(model_data.index_y)):model_data.year(y)
-                    )
+                    - cumu_x_stor_R[y, s, z]
                 ) for s in ipp.index_stor_existing, z in model_data.index_z
             ) -
             # fixed costs
@@ -1594,8 +1527,7 @@ function ipp_cap_upper(
                         ) * (1 + ipp.loss_dist) -
                         # green technology subscription at time t
                         sum(
-                            ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * sum(green_developer.green_tech_buildout_my(Symbol(Int(y_symbol)), j, z, h) for y_symbol in
-                            model_data.year(first(model_data.index_y_fix)):model_data.year(y))
+                            ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * sum_since_run_start(green_developer.green_tech_buildout_my, model_data, y, j, z, h)
                             for j in green_developer.index_j, h in z_to_h_dict[z]
                         )
                     ) for z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
@@ -1603,38 +1535,26 @@ function ipp_cap_upper(
                     sum(
                         eta[y, p, k, z, d, t] *
                         ipp.rho_E_my(p, k, z, d, t) * (
-                            ipp.x_E_my(p, z, k) - sum(
-                                ipp.x_R_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_R_cumu(p, k, z)
+                            ipp.x_E_my(p, z, k) - sum_over_window(ipp.x_R_my, model_data, y, p, k, z) - ipp.x_R_cumu(p, k, z)
                         ) for k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - sum(
                         eta[y, p_star, k, z, d, t] *
                         ipp.rho_E_my(p_star, k, z, d, t) * (
-                            ipp.x_E_my(p_star, z, k) - sum(
-                                ipp.x_R_my(Symbol(Int(y_symbol)), p_star, k, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_R_cumu(p_star, k, z)
+                            ipp.x_E_my(p_star, z, k) - sum_over_window(ipp.x_R_my, model_data, y, p_star, k, z) - ipp.x_R_cumu(p_star, k, z)
                         ) for k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                     )
                 ) - (
                     sum(
                         lambda[y, p, k, z, d, t] *
                         ipp.rho_C_my(p, k, z, d, t) * (
-                            sum(
-                                ipp.x_C_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_C_cumu(p, k, z)
+                            sum_over_window(ipp.x_C_my, model_data, y, p, k, z) + ipp.x_C_cumu(p, k, z)
                         ) for k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - sum(
                         lambda[y, p_star, k, z, d, t] *
                         ipp.rho_C_my(p_star, k, z, d, t) * (
-                            sum(
-                                ipp.x_C_my(Symbol(Int(y_symbol)), p_star, k, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_C_cumu(p_star, k, z)
+                            sum_over_window(ipp.x_C_my, model_data, y, p_star, k, z) + ipp.x_C_cumu(p_star, k, z)
                         ) for k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                     )
                 ) + 
@@ -1650,19 +1570,13 @@ function ipp_cap_upper(
                     sum(
                         theta_E_energy[y, p, s, z, d, t] *
                         ipp.stor_duration_existing(s) * (
-                            ipp.x_stor_E_my(p, z, s) - sum(
-                                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_stor_R_cumu(p, s, z)
+                            ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
                         ) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - sum(
                         theta_E_energy[y, p_star, s, z, d, t] *
                         ipp.stor_duration_existing(s) * (
-                            ipp.x_stor_E_my(p_star, z, s) - sum(
-                                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p_star, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_stor_R_cumu(p_star, s, z)
+                            ipp.x_stor_E_my(p_star, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p_star, s, z) - ipp.x_stor_R_cumu(p_star, s, z)
                         ) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                     )
                 ) - 
@@ -1670,37 +1584,25 @@ function ipp_cap_upper(
                     sum(
                         theta_E_discharge[y, p, s, z, d, t] *
                         ipp.rte_stor_E_my(y, p, z, s) * (
-                            ipp.x_stor_E_my(p, z, s) - sum(
-                                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_stor_R_cumu(p, s, z)
+                            ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
                         ) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - sum(
                         theta_E_discharge[y, p_star, s, z, d, t] *
                         ipp.rte_stor_E_my(y, p_star, z, s) * (
-                            ipp.x_stor_E_my(p_star, z, s) - sum(
-                                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p_star, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_stor_R_cumu(p_star, s, z)
+                            ipp.x_stor_E_my(p_star, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p_star, s, z) - ipp.x_stor_R_cumu(p_star, s, z)
                         ) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                     )
                 ) - 
                 (
                     sum(
                         theta_E_charge[y, p, s, z, d, t] * (
-                            ipp.x_stor_E_my(p, z, s) - sum(
-                                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_stor_R_cumu(p, s, z)
+                            ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
                         ) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - sum(
                         theta_E_charge[y, p_star, s, z, d, t] * (
-                            ipp.x_stor_E_my(p_star, z, s) - sum(
-                                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p_star, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_stor_R_cumu(p_star, s, z)
+                            ipp.x_stor_E_my(p_star, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p_star, s, z) - ipp.x_stor_R_cumu(p_star, s, z)
                         ) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                     )
                 ) - 
@@ -1708,39 +1610,27 @@ function ipp_cap_upper(
                     sum(
                         pi_E_charge[y, p, s, z, d, t] *
                         ipp.stor_duration_existing(s) * (
-                            ipp.x_stor_E_my(p, z, s) - sum(
-                                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_stor_R_cumu(p, s, z)
+                            ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
                         ) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - 
                     sum(
                         pi_E_charge[y, p_star, s, z, d, t] *
                         ipp.stor_duration_existing(s) * (
-                            ipp.x_stor_E_my(p_star, z, s) - sum(
-                                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p_star, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_stor_R_cumu(p_star, s, z)
+                            ipp.x_stor_E_my(p_star, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p_star, s, z) - ipp.x_stor_R_cumu(p_star, s, z)
                         ) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                     )
                 ) -
                 (
                     sum(
                         kappa_E[y, p, s, z, d, t] * (
-                            ipp.x_stor_E_my(p, z, s) - sum(
-                                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_stor_R_cumu(p, s, z)
+                            ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
                         ) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - 
                     sum(
                         kappa_E[y, p_star, s, z, d, t] * (
-                            ipp.x_stor_E_my(p_star, z, s) - sum(
-                                ipp.x_stor_R_my(Symbol(Int(y_symbol)), p_star, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) - ipp.x_stor_R_cumu(p_star, s, z)
+                            ipp.x_stor_E_my(p_star, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p_star, s, z) - ipp.x_stor_R_cumu(p_star, s, z)
                         ) for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                     )
                 ) - 
@@ -1748,20 +1638,14 @@ function ipp_cap_upper(
                     sum(
                         theta_C_energy[y, p, s, z, d, t] *
                         ipp.stor_duration_new(s) * (
-                            sum(
-                                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_stor_C_cumu(p, s, z)
+                            sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
                         ) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - 
                     sum(
                         theta_C_energy[y, p_star, s, z, d, t] *
                         ipp.stor_duration_new(s) * (
-                            sum(
-                                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p_star, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_stor_C_cumu(p_star, s, z)
+                            sum_over_window(ipp.x_stor_C_my, model_data, y, p_star, s, z) + ipp.x_stor_C_cumu(p_star, s, z)
                         ) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                     )
                 ) - 
@@ -1769,39 +1653,27 @@ function ipp_cap_upper(
                     sum(
                         theta_C_discharge[y, p, s, z, d, t] *
                         ipp.rte_stor_C_my(y, p, z, s) * (
-                            sum(
-                                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_stor_C_cumu(p, s, z)
+                            sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
                         ) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - 
                     sum(
                         theta_C_discharge[y, p_star, s, z, d, t] *
                         ipp.rte_stor_C_my(y, p_star, z, s) * (
-                            sum(
-                                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p_star, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_stor_C_cumu(p_star, s, z)
+                            sum_over_window(ipp.x_stor_C_my, model_data, y, p_star, s, z) + ipp.x_stor_C_cumu(p_star, s, z)
                         ) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t 
                     )
                 ) - 
                 (
                     sum(
                         theta_C_charge[y, p, s, z, d, t] * (
-                            sum(
-                                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_stor_C_cumu(p, s, z)
+                            sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
                         ) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - 
                     sum(
                         theta_C_charge[y, p_star, s, z, d, t] * (
-                            sum(
-                                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p_star, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_stor_C_cumu(p_star, s, z)
+                            sum_over_window(ipp.x_stor_C_my, model_data, y, p_star, s, z) + ipp.x_stor_C_cumu(p_star, s, z)
                         ) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t 
                     )
                 ) - 
@@ -1809,39 +1681,27 @@ function ipp_cap_upper(
                     sum(
                         pi_C_charge[y, p, s, z, d, t] *
                         ipp.stor_duration_new(s) * (
-                            sum(
-                                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_stor_C_cumu(p, s, z)
+                            sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
                         ) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - 
                     sum(
                         pi_C_charge[y, p_star, s, z, d, t] *
                         ipp.stor_duration_new(s) * (
-                            sum(
-                                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p_star, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_stor_C_cumu(p_star, s, z)
+                            sum_over_window(ipp.x_stor_C_my, model_data, y, p_star, s, z) + ipp.x_stor_C_cumu(p_star, s, z)
                         ) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                     )
                 ) - 
                 (
                     sum(
                         kappa_C[y, p, s, z, d, t] * (
-                            sum(
-                                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_stor_C_cumu(p, s, z)
+                            sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
                         ) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t, 
                         p in ipp.index_p
                     ) - 
                     sum(
                         kappa_C[y, p_star, s, z, d, t] * (
-                            sum(
-                                ipp.x_stor_C_my(Symbol(Int(y_symbol)), p_star, s, z) for y_symbol in
-                                model_data.year(first(model_data.index_y)):model_data.year(y)
-                            ) + ipp.x_stor_C_cumu(p_star, s, z)
+                            sum_over_window(ipp.x_stor_C_my, model_data, y, p_star, s, z) + ipp.x_stor_C_cumu(p_star, s, z)
                         ) for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t 
                     )
                 ) -
@@ -1880,19 +1740,13 @@ function ipp_cap_upper(
     @constraint(
         WMDER_IPP,
         Eq_sigma[y in model_data.index_y, k in ipp.index_k_existing, z in model_data.index_z],
-        ipp.x_E_my(p_star, z, k) - sum(
-            x_R[Symbol(Int(y_symbol)), k, z] for
-            y_symbol in model_data.year(first(model_data.index_y)):model_data.year(y)
-        ) - ipp.x_R_cumu(p_star, k, z) >= 0
+        capacity_E[y, k, z] >= 0
     )
 
     @constraint(
         WMDER_IPP,
         Eq_sigma_stor[y in model_data.index_y, s in ipp.index_stor_existing, z in model_data.index_z],
-        ipp.x_stor_E_my(p_star, z, s) - sum(
-            x_stor_R[Symbol(Int(y_symbol)), s, z] for
-            y_symbol in model_data.year(first(model_data.index_y)):model_data.year(y)
-        ) - ipp.x_stor_R_cumu(p_star, s, z) >= 0
+        capacity_stor_E[y, s, z] >= 0
     )
 
     # dual feasible constraints
@@ -2059,8 +1913,7 @@ function ipp_cap_upper(
             ) * (1 + ipp.loss_dist) +
             # green technology subscription at time t
             sum(
-                ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * sum(green_developer.green_tech_buildout_my(Symbol(Int(y_symbol)), j, z, h) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y))
+                ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * sum_since_run_start(green_developer.green_tech_buildout_my, model_data, y, j, z, h)
                 for j in green_developer.index_j, h in z_to_h_dict[z]
             )
         end
@@ -2080,12 +1933,7 @@ function ipp_cap_upper(
             d in model_data.index_d,
             t in model_data.index_t,
         ],
-        ipp.rho_E_my(p_star, k, z, d, t) * (
-            ipp.x_E_my(p_star, z, k) - sum(
-                x_R[Symbol(Int(y_symbol)), k, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) - ipp.x_R_cumu(p_star, k, z)
-        ) - y_E[y, p_star, k, z, d, t] >= 0
+        ipp.rho_E_my(p_star, k, z, d, t) * capacity_E[y, k, z] - y_E[y, p_star, k, z, d, t] >= 0
     )
     if length(ipp.index_p) >= 2
         @constraint(
@@ -2099,10 +1947,7 @@ function ipp_cap_upper(
                 t in model_data.index_t,
             ],
             ipp.rho_E_my(p, k, z, d, t) * (
-                ipp.x_E_my(p, z, k) - sum(
-                    ipp.x_R_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) - ipp.x_R_cumu(p, k, z)
+                ipp.x_E_my(p, z, k) - sum_over_window(ipp.x_R_my, model_data, y, p, k, z) - ipp.x_R_cumu(p, k, z)
             ) - y_E[y, p, k, z, d, t] >= 0
         )
     end
@@ -2116,12 +1961,7 @@ function ipp_cap_upper(
             d in model_data.index_d,
             t in model_data.index_t,
         ],
-        ipp.rho_C_my(p_star, k, z, d, t) * (
-            sum(
-                x_C[Symbol(Int(y_symbol)), k, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) + ipp.x_C_cumu(p_star, k, z)
-        ) - y_C[y, p_star, k, z, d, t] >= 0
+        ipp.rho_C_my(p_star, k, z, d, t) * capacity_C[y, k, z] - y_C[y, p_star, k, z, d, t] >= 0
     )
     if length(ipp.index_p) >= 2
         @constraint(
@@ -2135,10 +1975,7 @@ function ipp_cap_upper(
                 t in model_data.index_t,
             ],
             ipp.rho_C_my(p, k, z, d, t) * (
-                sum(
-                    ipp.x_C_my(Symbol(Int(y_symbol)), p, k, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) + ipp.x_C_cumu(p, k, z)
+                sum_over_window(ipp.x_C_my, model_data, y, p, k, z) + ipp.x_C_cumu(p, k, z)
             ) - y_C[y, p, k, z, d, t] >= 0
         )
     end
@@ -2202,12 +2039,7 @@ function ipp_cap_upper(
             d in model_data.index_d,
             t in model_data.index_t,
         ],
-        energy_E[y, p_star, s, z, d, t] <= ipp.stor_duration_existing(s) * (
-            ipp.x_stor_E_my(p_star, z, s) - sum(
-                x_stor_R[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) - ipp.x_stor_R_cumu(p_star, s, z)
-        )
+        energy_E[y, p_star, s, z, d, t] <= ipp.stor_duration_existing(s) * capacity_stor_E[y, s, z]
     )
     if length(ipp.index_p) >= 2
         @constraint(
@@ -2221,10 +2053,7 @@ function ipp_cap_upper(
                 t in model_data.index_t,
             ],
             energy_E[y, p, s, z, d, t] <= ipp.stor_duration_existing(s) * (
-                ipp.x_stor_E_my(p, z, s) - sum(
-                    ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) - ipp.x_stor_R_cumu(p, s, z)
+                ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
             )
         )
     end
@@ -2238,12 +2067,7 @@ function ipp_cap_upper(
             d in model_data.index_d,
             t in model_data.index_t,
         ],
-        discharge_E[y, p_star, s, z, d, t] <= ipp.rte_stor_E_my(y, p_star, z, s) * (
-            ipp.x_stor_E_my(p_star, z, s) - sum(
-                x_stor_R[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) - ipp.x_stor_R_cumu(p_star, s, z)
-        )
+        discharge_E[y, p_star, s, z, d, t] <= ipp.rte_stor_E_my(y, p_star, z, s) * capacity_stor_E[y, s, z]
     )
     if length(ipp.index_p) >= 2
         @constraint(
@@ -2257,10 +2081,7 @@ function ipp_cap_upper(
                 t in model_data.index_t,
             ],
             discharge_E[y, p, s, z, d, t] <= ipp.rte_stor_E_my(y, p, z, s) * (
-                ipp.x_stor_E_my(p, z, s) - sum(
-                    ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) - ipp.x_stor_R_cumu(p, s, z)
+                ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
             )
         )
     end
@@ -2275,10 +2096,7 @@ function ipp_cap_upper(
             t in model_data.index_t,
         ],
         charge_E[y, p_star, s, z, d, t] <= 
-            ipp.x_stor_E_my(p_star, z, s) - sum(
-                x_stor_R[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) - ipp.x_stor_R_cumu(p_star, s, z)
+            capacity_stor_E[y, s, z]
     )
     if length(ipp.index_p) >= 2
         @constraint(
@@ -2292,10 +2110,7 @@ function ipp_cap_upper(
                 t in model_data.index_t,
             ],
             charge_E[y, p, s, z, d, t] <= 
-                ipp.x_stor_E_my(p, z, s) - sum(
-                    ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) - ipp.x_stor_R_cumu(p, s, z)
+                ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
         )
     end
 
@@ -2336,12 +2151,7 @@ function ipp_cap_upper(
             d in model_data.index_d,
             t in model_data.index_t.elements[2:end],
         ],
-        charge_E[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_existing(s) * (
-            ipp.x_stor_E_my(p_star, z, s) - sum(
-                x_stor_R[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) - ipp.x_stor_R_cumu(p_star, s, z)
-        ) -
+        charge_E[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_existing(s) * capacity_stor_E[y, s, z] -
         energy_E[y, p_star, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]]
     )
     if length(ipp.index_p) >= 2
@@ -2356,10 +2166,7 @@ function ipp_cap_upper(
                 t in model_data.index_t.elements[2:end],
             ],
             charge_E[y, p, s, z, d, t] * delta_t <= ipp.stor_duration_existing(s) * (
-                ipp.x_stor_E_my(p, z, s) - sum(
-                    ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) - ipp.x_stor_R_cumu(p, s, z)
+                ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
             ) -
             energy_E[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]]
         )
@@ -2374,12 +2181,7 @@ function ipp_cap_upper(
             d in model_data.index_d,
             t in [model_data.index_t.elements[1]],
         ],
-        charge_E[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_existing(s) * (
-            ipp.x_stor_E_my(p_star, z, s) - sum(
-                x_stor_R[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) - ipp.x_stor_R_cumu(p_star, s, z)
-        ) -
+        charge_E[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_existing(s) * capacity_stor_E[y, s, z] -
         ipp.initial_energy_existing_my(y, p_star, s, z, d)
     )
     if length(ipp.index_p) >= 2
@@ -2394,10 +2196,7 @@ function ipp_cap_upper(
                 t in [model_data.index_t.elements[1]],
             ],
             charge_E[y, p, s, z, d, t] * delta_t <= ipp.stor_duration_existing(s) * (
-                ipp.x_stor_E_my(p, z, s) - sum(
-                    ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) - ipp.x_stor_R_cumu(p, s, z)
+                ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
             ) -
             ipp.initial_energy_existing_my(y, p, s, z, d)
         )
@@ -2413,10 +2212,7 @@ function ipp_cap_upper(
             t in model_data.index_t.elements,
         ],
         charge_E[y, p_star, s, z, d, t] + discharge_E[y, p_star, s, z, d, t] / ipp.rte_stor_E_my(y, p_star, z, s) <= 
-            ipp.x_stor_E_my(p_star, z, s) - sum(
-                x_stor_R[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) - ipp.x_stor_R_cumu(p_star, s, z)
+            capacity_stor_E[y, s, z]
     )
     if length(ipp.index_p) >= 2
         @constraint(
@@ -2430,10 +2226,7 @@ function ipp_cap_upper(
                 t in model_data.index_t.elements,
             ],
             charge_E[y, p, s, z, d, t] + discharge_E[y, p, s, z, d, t] / ipp.rte_stor_E_my(y, p, z, s) <= 
-                ipp.x_stor_E_my(p, z, s) - sum(
-                    ipp.x_stor_R_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) - ipp.x_stor_R_cumu(p, s, z)
+                ipp.x_stor_E_my(p, z, s) - sum_over_window(ipp.x_stor_R_my, model_data, y, p, s, z) - ipp.x_stor_R_cumu(p, s, z)
         )
     end
 
@@ -2474,12 +2267,7 @@ function ipp_cap_upper(
             d in model_data.index_d,
             t in model_data.index_t,
         ],
-        energy_C[y, p_star, s, z, d, t] <= ipp.stor_duration_new(s) * (
-            sum(
-                x_stor_C[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) + ipp.x_stor_C_cumu(p_star, s, z)
-        )
+        energy_C[y, p_star, s, z, d, t] <= ipp.stor_duration_new(s) * capacity_stor_C[y, s, z]
     )
     if length(ipp.index_p) >= 2
         @constraint(
@@ -2493,10 +2281,7 @@ function ipp_cap_upper(
                 t in model_data.index_t,
             ],
             energy_C[y, p, s, z, d, t] <= ipp.stor_duration_new(s) * (
-                sum(
-                    ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) + ipp.x_stor_C_cumu(p, s, z)
+                sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
             )
         )
     end
@@ -2510,12 +2295,7 @@ function ipp_cap_upper(
             d in model_data.index_d,
             t in model_data.index_t,
         ],
-        discharge_C[y, p_star, s, z, d, t] <= ipp.rte_stor_C_my(y, p_star, z, s) * (
-            sum(
-                x_stor_C[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) + ipp.x_stor_C_cumu(p_star, s, z)
-        )
+        discharge_C[y, p_star, s, z, d, t] <= ipp.rte_stor_C_my(y, p_star, z, s) * capacity_stor_C[y, s, z]
     )
     if length(ipp.index_p) >= 2
         @constraint(
@@ -2529,10 +2309,7 @@ function ipp_cap_upper(
                 t in model_data.index_t,
             ],
             discharge_C[y, p, s, z, d, t] <= ipp.rte_stor_C_my(y, p, z, s) * (
-                sum(
-                    ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) + ipp.x_stor_C_cumu(p, s, z)
+                sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
             )
         )
     end
@@ -2547,10 +2324,7 @@ function ipp_cap_upper(
             t in model_data.index_t,
         ],
         charge_C[y, p_star, s, z, d, t] <= 
-            sum(
-                x_stor_C[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) + ipp.x_stor_C_cumu(p_star, s, z)
+            capacity_stor_C[y, s, z]
     )
     if length(ipp.index_p) >= 2
         @constraint(
@@ -2564,10 +2338,7 @@ function ipp_cap_upper(
                 t in model_data.index_t,
             ],
             charge_C[y, p, s, z, d, t] <= 
-                sum(
-                    ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) + ipp.x_stor_C_cumu(p, s, z)
+                sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
         )
     end
 
@@ -2608,12 +2379,7 @@ function ipp_cap_upper(
             d in model_data.index_d,
             t in model_data.index_t.elements[2:end],
         ],
-        charge_C[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_new(s) * (
-            sum(
-                x_stor_C[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) + ipp.x_stor_C_cumu(p_star, s, z)
-        ) -
+        charge_C[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_new(s) * capacity_stor_C[y, s, z] -
         energy_C[y, p_star, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]]
     )
     if length(ipp.index_p) >= 2
@@ -2628,10 +2394,7 @@ function ipp_cap_upper(
                 t in model_data.index_t.elements[2:end],
             ],
             charge_C[y, p, s, z, d, t] * delta_t <= ipp.stor_duration_new(s) * (
-                sum(
-                    ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) + ipp.x_stor_C_cumu(p, s, z)
+                sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
             ) -
             energy_C[y, p, s, z, d, model_data.index_t.elements[findall(x -> x == (model_data.time(t)-delta_t), model_data.time.values)][1]]
         )
@@ -2646,12 +2409,7 @@ function ipp_cap_upper(
             d in model_data.index_d,
             t in [model_data.index_t.elements[1]],
         ],
-        charge_C[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_new(s) * (
-            sum(
-                x_stor_C[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) + ipp.x_stor_C_cumu(p_star, s, z)
-        ) -
+        charge_C[y, p_star, s, z, d, t] * delta_t <= ipp.stor_duration_new(s) * capacity_stor_C[y, s, z] -
         ipp.initial_energy_new_my(y, p_star, s, z, d)
     )
     if length(ipp.index_p) >= 2
@@ -2666,10 +2424,7 @@ function ipp_cap_upper(
                 t in [model_data.index_t.elements[1]],
             ],
             charge_C[y, p, s, z, d, t] * delta_t <= ipp.stor_duration_new(s) * (
-                sum(
-                    ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) + ipp.x_stor_C_cumu(p, s, z)
+                sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
             ) -
             ipp.initial_energy_new_my(y, p, s, z, d)
         )
@@ -2685,10 +2440,7 @@ function ipp_cap_upper(
             t in model_data.index_t.elements,
         ],
         charge_C[y, p_star, s, z, d, t] + discharge_C[y, p_star, s, z, d, t] / ipp.rte_stor_C_my(y, p_star, z, s) <= 
-            sum(
-                x_stor_C[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                model_data.year(first(model_data.index_y)):model_data.year(y)
-            ) + ipp.x_stor_C_cumu(p_star, s, z)
+            capacity_stor_C[y, s, z]
     )
     if length(ipp.index_p) >= 2
         @constraint(
@@ -2702,10 +2454,7 @@ function ipp_cap_upper(
                 t in model_data.index_t.elements,
             ],
             charge_C[y, p, s, z, d, t] + discharge_C[y, p, s, z, d, t] / ipp.rte_stor_C_my(y, p, z, s) <= 
-                sum(
-                    ipp.x_stor_C_my(Symbol(Int(y_symbol)), p, s, z) for y_symbol in
-                    model_data.year(first(model_data.index_y)):model_data.year(y)
-                ) + ipp.x_stor_C_cumu(p, s, z)
+                sum_over_window(ipp.x_stor_C_my, model_data, y, p, s, z) + ipp.x_stor_C_cumu(p, s, z)
         )
     end
 
@@ -2819,8 +2568,7 @@ function ipp_cap_upper(
                     ) * (1 + ipp.loss_dist) -
                     # green technology subscription at time t
                     sum(
-                        ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * sum(green_developer.green_tech_buildout_my(Symbol(Int(y_symbol)), j, z, h) for y_symbol in
-                        model_data.year(first(model_data.index_y_fix)):model_data.year(y))
+                        ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * sum_since_run_start(green_developer.green_tech_buildout_my, model_data, y, j, z, h)
                         for j in green_developer.index_j, h in z_to_h_dict[z]
                     )
                 ) for z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
@@ -2988,10 +2736,7 @@ function ipp_cap_upper(
             k in ipp.index_k_existing,
             z in model_data.index_z
         ],
-        x_R_mce[y, k, z] == sum(
-            x_R[Symbol(Int(y_symbol)), k, z] for
-            y_symbol in model_data.year(first(model_data.index_y)):model_data.year(y)
-        )
+        x_R_mce[y, k, z] == cumu_x_R[y, k, z]
     )
     @constraint(
         WMDER_IPP,
@@ -3000,10 +2745,7 @@ function ipp_cap_upper(
             s in ipp.index_stor_existing,
             z in model_data.index_z
         ],
-        x_stor_R_mce[y, s, z] == sum(
-            x_stor_R[Symbol(Int(y_symbol)), s, z] for
-            y_symbol in model_data.year(first(model_data.index_y)):model_data.year(y)
-        )
+        x_stor_R_mce[y, s, z] == cumu_x_stor_R[y, s, z]
     )
 
     # linking constraints on total investment of p_star at year y
@@ -3014,10 +2756,7 @@ function ipp_cap_upper(
             k in ipp.index_k_new,
             z in model_data.index_z
         ],
-        x_C_mce[y, k, z] == sum(
-            x_C[Symbol(Int(y_symbol)), k, z] for
-            y_symbol in model_data.year(first(model_data.index_y)):model_data.year(y)
-        )
+        x_C_mce[y, k, z] == cumu_x_C[y, k, z]
     )
     @constraint(
         WMDER_IPP,
@@ -3026,10 +2765,7 @@ function ipp_cap_upper(
             k in ipp.index_stor_new,
             z in model_data.index_z
         ],
-        x_stor_C_mce[y, k, z] == sum(
-            x_stor_C[Symbol(Int(y_symbol)), k, z] for
-            y_symbol in model_data.year(first(model_data.index_y)):model_data.year(y)
-        )
+        x_stor_C_mce[y, k, z] == cumu_x_stor_C[y, k, z]
     )
 
     # McCormick-envelope relaxation
@@ -3099,39 +2835,18 @@ function ipp_cap_upper(
         (y, z) -> begin
             # bulk generation available capacity at time t
             sum(
-                ipp.capacity_credit_E_my(y, z, k) * (
-                    ipp.x_E_my(p_star, z, k) - sum(
-                        x_R[Symbol(Int(y_symbol)), k, z] for y_symbol in
-                        model_data.year(first(model_data.index_y)):model_data.year(y)
-                    ) - ipp.x_R_cumu(p_star, k, z)
-                ) for k in ipp.index_k_existing
+                ipp.capacity_credit_E_my(y, z, k) * capacity_E[y, k, z] for k in ipp.index_k_existing
             ) + sum(
-                ipp.capacity_credit_C_my(y, z, k) * (
-                    sum(
-                        x_C[Symbol(Int(y_symbol)), k, z] for y_symbol in
-                        model_data.year(first(model_data.index_y)):model_data.year(y)
-                    ) + ipp.x_C_cumu(p_star, k, z)
-                ) for k in ipp.index_k_new
+                ipp.capacity_credit_C_my(y, z, k) * capacity_C[y, k, z] for k in ipp.index_k_new
             ) +
             sum(
-                ipp.capacity_credit_stor_E_my(y, z, s) * (
-                    ipp.x_stor_E_my(p_star, z, s) - sum(
-                        x_stor_R[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                        model_data.year(first(model_data.index_y)):model_data.year(y)
-                    ) - ipp.x_stor_R_cumu(p_star, s, z)
-                ) for s in ipp.index_stor_existing
+                ipp.capacity_credit_stor_E_my(y, z, s) * capacity_stor_E[y, s, z] for s in ipp.index_stor_existing
             ) + sum(
-                ipp.capacity_credit_stor_C_my(y, z, s) * (
-                    sum(
-                        x_stor_C[Symbol(Int(y_symbol)), s, z] for y_symbol in
-                        model_data.year(first(model_data.index_y)):model_data.year(y)
-                    ) + ipp.x_stor_C_cumu(p_star, s, z)
-                ) for s in ipp.index_stor_new
+                ipp.capacity_credit_stor_C_my(y, z, s) * capacity_stor_C[y, s, z] for s in ipp.index_stor_new
             ) +
             # green technology subscription
             sum(
-                ipp.capacity_credit_C_my(y, z, j) * sum(green_developer.green_tech_buildout_my(Symbol(Int(y_symbol)), j, z, h) for y_symbol in
-                model_data.year(first(model_data.index_y_fix)):model_data.year(y))
+                ipp.capacity_credit_C_my(y, z, j) * sum_since_run_start(green_developer.green_tech_buildout_my, model_data, y, j, z, h)
                 for j in green_developer.index_j, h in z_to_h_dict[z]
             ) -
             # flow out of zone z
