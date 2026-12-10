@@ -16,11 +16,13 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Run configuration defined once in `src`, with Configurations.jl | #69 | merged; integration test passed |
 | 1. Fix the failure path, add diagnostics and MPPDC settings | #68 | merged |
 | Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
-| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: `eh/62-refactor-a` | 2a done, integration check pending; 2b next |
+| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75 | 2a in review, integration check next; 2b after |
+| Build every lower-level solve for the current window's years | not started | after 2b; changes results (see "Years" below) |
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
 | Storage as a subset of one technology set, instead of separate variables | #76 | issue; after #62. 2b's shared dispatch builder works over a technology set to prepare for it |
+| MPPDC with two or more IPPs: the upper level's strong-duality and reserve constraints are commented out | not filed | proposed: an issue, and an error for 2+ IPPs until fixed |
 
 ### Step 1 (#68): failure path, diagnostics, settings
 
@@ -47,6 +49,11 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
   - Named `@expression`s for cumulative capacity, instead of the same sum written out about 90 times.
   - One builder for the dispatch constraints the lower and upper levels share.
   - Split `ipp_cap_upper` into named parts.
+  - The loop chooses the years each model is built for and passes them in; the builders stop choosing between `current_year` and `previous_year` themselves, and the loop states the lower level's year shift instead of reading it off a variable's axes. No change in which years are used (see "Years").
+  - Lower-level primal and dual objectives as functions in the model file, used by `ipp_calc_duality_gap` and the strong-duality constraint, instead of being written out in the solve file.
+  - Order each file top-down: the solve file starts with `solve_agent_problem_ipp_cap`, then its helpers in call order; the model file goes McCormick table, lower level, lower dual, upper level.
+
+**Years.** `ipp.current_year` is the first year of the window the IPP last finished an upper-level solve for. `get_index_y` builds the lower level from it, so a new window's first lower-level solve is the previous year's problem: its load, DG, DER aggregation and fleet. Its duals are then shifted onto the current years. Every later solve in the window uses the current years. Scenario-3's 2027 lower-level IIS is in fact a 2026 problem. 2b makes this explicit without changing it; then a small PR builds every lower-level solve for the current window, with a regression comparison, before #71.
 
 **Order after step 2.** #71 and step 3 change results, so they come after the refactor, and one baseline serves it and #71. They are also simpler on the new structure: #71 is a change in one place in the now-short loop; the new bound windows (step 3, items 1 and 3) go in the single table-driven dual-window code from 2a; and curtailment (item 2) goes in the dispatch builder 2b shares between the levels.
 
@@ -73,17 +80,23 @@ Duals of new-build technologies with no capacity in the lower level are often de
 
 These runs used #68's branch before the IIS files were written one constraint per line, so the files cut off after 100 constraints. The logged family summaries are complete.
 
-**Found in 2a, to check:** only the first lower-level solve of a year uses the previous year's DER aggregator capacities and BTM storage availability. The upper level, and any later lower-level solve in the same year, use the current year's, so the lower level's inputs change between its first and second solve. The refactor keeps this and documents it, but it may be unintended.
-
 Changes to consider, in order:
 
-1. **Replace `U_if_zero = 100`** with a bound based on the data, e.g. on the largest cost coefficient in the dual-feasibility constraints, or on a value of lost load. Also give the relative windows `[p(1−b), p(1+b)]` an absolute floor, so a small nonzero dual doesn't get a near-zero window.
-2. **Let both levels curtail surplus**, the cause of the `max_build = 500` failures: a curtailment variable in the supply-demand balance, at zero or a small cost. It goes in the dispatch builder 2b shares between the levels, with its dual in the upper level's dual-feasibility constraints. Whether to also add unserved energy at a value of lost load is a separate question; no IIS so far has shown a shortfall.
+1. **Replace `U_if_zero = 100`** with a bound based on the data. Candidates: the largest value of the same term's duals over all indices, times `1 + bound_size` (perhaps per representative day, since day weights scale the duals); the largest cost coefficient in the dual-feasibility constraints; a value of lost load. Also give the relative windows `[p(1−b), p(1+b)]` an absolute floor, so a small nonzero dual doesn't get a near-zero window. The terms' lower-level constraints are all `≥` in a minimization, so the duals are nonnegative, and `abs` only turns tiny negative solver noise into tiny positive values with near-zero windows; treat values below a tolerance as 0.
+2. **Give the surplus somewhere to go**, the cause of the `max_build = 500` failures.
+   - Utility-scale resources should be curtailable; customer PV should not be, at least by default. But in the failing hours the IPPs' generation is already at zero, so curtailing it alone doesn't help: the surplus is DG, fixed imports (`eximport_my`) and, in scenario-3, green-tech subscriptions. First, measure how much of the surplus each makes up. Curtailing green-tech output (utility-scale) is one option.
+   - More storage: possible once item 1 fixes the `max_build = 5000` failure.
+   - Transmission expansion: a big change, outside #62; to outline in an issue.
+   - Retiring model-built capacity: #70.
+   - Curtailment goes in the dispatch builder 2b shares between the levels, with its dual in the upper level's dual-feasibility constraints.
+   - Also allow unserved load at a configurable value of lost load, even though no IIS so far shows a shortfall.
 3. When the upper level stays infeasible, reset to wide bounds instead of reusing stale ones.
 4. Gurobi `NumericFocus` and scaling settings for the MPPDC solves; coefficients reached about 1e15 in #62.
 5. Only if needed: bound the duals using the lower-level dual problem, e.g. an interior (barrier) solution, or optimization-based bound tightening.
 
 Then rerun the failing scenarios with `max_build` both at 500 and raised, since items 1 and 2 address different failures.
+
+Also seen in these runs: in many years the duality gap stays the same for several iterations while the bounds keep narrowing, so those iterations are wasted. Stop, or widen instead, when the gap doesn't change.
 
 ## Archive
 
