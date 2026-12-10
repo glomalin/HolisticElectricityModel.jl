@@ -160,6 +160,28 @@ planned_capacity_stor_C(ipp, model_data, y, p, s, z) =
 green_subscription_capacity(green_developer, model_data, y, j, z, h) =
     sum_since_run_start(green_developer.green_tech_buildout_my, model_data, y, j, z, h)
 
+# IPP p's capacity in year y as the lower level counts it: existing capacity less every planned
+# retirement since the run's first year, and every planned build since then. This differs from
+# planned_capacity_* (see the "Years" note in docs/plans/issue-62.md).
+lower_capacity_E(ipp, model_data, y, p, k, z) =
+    ipp.x_E_my(p, z, k) - sum_since_run_start(ipp.x_R_my, model_data, y, p, k, z)
+lower_capacity_C(ipp, model_data, y, p, k, z) = sum_since_run_start(ipp.x_C_my, model_data, y, p, k, z)
+lower_capacity_stor_E(ipp, model_data, y, p, s, z) =
+    ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
+lower_capacity_stor_C(ipp, model_data, y, p, s, z) = sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
+
+"""
+The lower level's limits on dispatch, as `add_dispatch_constraints!` takes them: available
+generation (capacity times availability, at least 0 to absorb rounding) and storage power
+capacity. Also used for the same terms of the hand-written lower-level dual.
+"""
+lower_level_capacity(ipp, model_data) = (
+    gen_E = (y, p, k, z, d, t) -> max(0.0, ipp.rho_E_my(p, k, z, d, t) * (lower_capacity_E(ipp, model_data, y, p, k, z))),
+    gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) * (lower_capacity_C(ipp, model_data, y, p, k, z)),
+    stor_E = (y, p, s, z) -> lower_capacity_stor_E(ipp, model_data, y, p, s, z),
+    stor_C = (y, p, s, z) -> lower_capacity_stor_C(ipp, model_data, y, p, s, z),
+)
+
 """
 Lower level optimization results are used to set variable bounds for McCormick-envelope Relaxation
 """
@@ -239,17 +261,7 @@ function ipp_cap_lower(
 
     # Constraints
     vars = (; y_E, y_C, flow, charge_E, discharge_E, energy_E, charge_C, discharge_C, energy_C)
-    capacity = (
-        # max to avoid rounding errors
-        gen_E = (y, p, k, z, d, t) -> max(0.0, ipp.rho_E_my(p, k, z, d, t) * (
-            ipp.x_E_my(p, z, k) - sum_since_run_start(ipp.x_R_my, model_data, y, p, k, z)
-        )),
-        gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) * (
-            sum_since_run_start(ipp.x_C_my, model_data, y, p, k, z)
-        ),
-        stor_E = (y, p, s, z) -> ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z),
-        stor_C = (y, p, s, z) -> sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z),
-    )
+    capacity = lower_level_capacity(ipp, model_data)
     add_dispatch_constraints!(
         MPPDCMER_lower, ipp, model_data, index_y, vars, capacity,
         (y, z, h, m) -> customers.total_der_capacity_my_delay_update(y, z, h, m), cust_year, dera_year,
@@ -553,6 +565,7 @@ function ipp_cap_lower_dual(
     z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
 
     # Objective
+    capacity = lower_level_capacity(ipp, model_data)
     objective_function_lower_dual = begin
         sum(
             sum(
@@ -581,17 +594,13 @@ function ipp_cap_lower_dual(
                 sum(
                     eta_lower[y, p, k, z, d, t] *
                     # adding this max to avoid rounding errors
-                    max(0.0, ipp.rho_E_my(p, k, z, d, t) * (
-                        ipp.x_E_my(p, z, k) - sum_since_run_start(ipp.x_R_my, model_data, y, p, k, z)
-                    )) for p in ipp.index_p, k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    capacity.gen_E(y, p, k, z, d, t) for p in ipp.index_p, k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     lambda_lower[y, p, k, z, d, t] *
-                    ipp.rho_C_my(p, k, z, d, t) * (
-                        sum_since_run_start(ipp.x_C_my, model_data, y, p, k, z)
-                    ) for p in ipp.index_p, k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    capacity.gen_C(y, p, k, z, d, t) for p in ipp.index_p, k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) + 
             (
@@ -601,83 +610,63 @@ function ipp_cap_lower_dual(
             (
                 sum(
                     theta_E_energy_lower[y, p, s, z, d, t] *
-                    ipp.stor_duration_existing(s) * (
-                        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
-                    ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    ipp.stor_duration_existing(s) * capacity.stor_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     theta_E_discharge_lower[y, p, s, z, d, t] *
-                    ipp.rte_stor_E_my(y, p, z, s) * (
-                        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
-                    ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    ipp.rte_stor_E_my(y, p, z, s) * capacity.stor_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     theta_E_charge_lower[y, p, s, z, d, t] *
-                    (
-                        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
-                    ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    capacity.stor_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     pi_E_charge_lower[y, p, s, z, d, t] *
-                    ipp.stor_duration_existing(s) * (
-                        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
-                    ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    ipp.stor_duration_existing(s) * capacity.stor_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     kappa_E_lower[y, p, s, z, d, t] *
-                    (
-                        ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
-                    ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    capacity.stor_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     theta_C_energy_lower[y, p, s, z, d, t] *
-                    ipp.stor_duration_new(s) * (
-                        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
-                    )
+                    ipp.stor_duration_new(s) * capacity.stor_C(y, p, s, z)
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     theta_C_discharge_lower[y, p, s, z, d, t] *
-                    ipp.rte_stor_C_my(y, p, z, s) * (
-                        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
-                    ) 
+                    ipp.rte_stor_C_my(y, p, z, s) * capacity.stor_C(y, p, s, z) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
-                    theta_C_charge_lower[y, p, s, z, d, t] * (
-                        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
-                    ) 
+                    theta_C_charge_lower[y, p, s, z, d, t] * capacity.stor_C(y, p, s, z) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     pi_C_charge_lower[y, p, s, z, d, t] *
-                    ipp.stor_duration_new(s) * (
-                        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
-                    ) 
+                    ipp.stor_duration_new(s) * capacity.stor_C(y, p, s, z) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
-                    kappa_C_lower[y, p, s, z, d, t] * (
-                        sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
-                    ) 
+                    kappa_C_lower[y, p, s, z, d, t] * capacity.stor_C(y, p, s, z) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) + 
