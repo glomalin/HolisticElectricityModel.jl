@@ -720,6 +720,13 @@ function solve_agent_problem!(
     update_results::Bool,
     output_intermediate_results::Bool
 )
+    if length(ipp.index_p) > 1
+        # The upper level's strong-duality and planning-reserve constraints for two or more IPPs
+        # are commented out, so it would solve a looser problem and report it as an equilibrium.
+        error("The MPPDC IPP model supports only one IPP, but the data has $(length(ipp.index_p)) " *
+              "($(join(ipp.index_p, ", "))). See issue #77.")
+    end
+
     diff = 0.0
 
     for p in ipp.index_p
