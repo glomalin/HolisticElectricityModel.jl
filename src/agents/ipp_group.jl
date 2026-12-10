@@ -133,6 +133,7 @@ abstract type AbstractIPPGroup <: AgentGroup end
 
 mutable struct IPPGroup <: AbstractIPPGroup
     id::String
+    "First year of the window this IPP last finished an upper-level solve for (set in `ipp_calc_duality_gap`; the run's first year until then). Other agents read the IPP's results for this year. In a new window's first lower-level solve it is still the previous window's year, so that solve is built for the previous year (see `get_index_y`)."
     current_year::Symbol
 
     # Sets
@@ -298,7 +299,7 @@ mutable struct IPPGroup <: AbstractIPPGroup
 
     Max_Net_Load_my_dict::Dict
 
-    "Absolute values of the lower-level duals of the last successful lower-level solve, by McCormick term name (see `MCCORMICK_TERMS`)"
+    "The lower-level duals of the last successful lower-level solve, by McCormick term name (see `MCCORMICK_TERMS`). They are nonnegative, since every term's lower-level constraint is `≥` in a minimization; `lower_level_duals` takes absolute values, which only flips the sign of solver noise."
     last_lower_duals::Dict{Symbol, ParamArray}
 
     # duality gap

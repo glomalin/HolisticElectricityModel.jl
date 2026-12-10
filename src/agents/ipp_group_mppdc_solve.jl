@@ -101,6 +101,7 @@ function get_mccormick_bounds(lower, ipp, p_star, model_data; bound_size, skip_l
         for term in MCCORMICK_TERMS
     )
 end
+
 function ipp_calc_duality_gap(
     WMDER_IPP, ipp, p_star, model_data, delta_t,
     customers, der_aggregator, green_developer

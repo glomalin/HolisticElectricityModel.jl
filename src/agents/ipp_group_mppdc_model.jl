@@ -8,7 +8,7 @@ constraint and one of `p_star`'s cumulative capacity variables, replaced by a va
 relaxed with a McCormick envelope. Each term's bounds come from that dual's value in the
 lower-level solution (see `get_mccormick_bounds`).
 
-- `name`: the dual variable in the upper-level model, and the key of the term's bounds
+- `name`: the lower-level dual variable as it appears in the upper-level model, and the key of the term's bounds
 - `lower_constraint`: the lower-level constraint whose dual it is
 - `lower_constraint_first_t`: a separate lower-level constraint for the first time step, or
   `nothing` if `lower_constraint` covers every time step
@@ -641,7 +641,10 @@ function ipp_cap_lower(
 end
 
 """
-Lower level dual optimization results are used to set variable bounds for McCormick-envelope Relaxation
+The dual of the lower-level problem, written out by hand. It is not part of the MPPDC iteration:
+it is solved only with `mppdc.check_lower_dual`, to check that its objective equals the lower
+level's (see `check_lower_level_dual`). That checks the same dual algebra as the upper level's
+dual-feasibility constraints.
 """
 function ipp_cap_lower_dual(
     ipp, ipp_opts, model_data, delta_t, window_length, 
@@ -1102,7 +1105,8 @@ function ipp_cap_upper(
 
     WMDER_IPP = get_new_jump_model(ipp_opts.solvers["solve_agent_problem_ipp_mppdc"])
 
-    # Prepare cumulative parameters
+    # Bounds on the cumulative capacity variables (x_R_mce, x_C_mce, x_stor_R_mce, x_stor_C_mce),
+    # for the McCormick envelopes
     X_R_cumu_L = initialize_param("x_R_L", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z)
     X_R_cumu_U = initialize_param("x_R_U", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z)
     fill!(X_R_cumu_U, NaN)
