@@ -22,7 +22,7 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
 | Storage as a subset of one technology set, instead of separate variables | #76 | issue; after #62. 2b's shared dispatch builder works over a technology set to prepare for it |
-| MPPDC with two or more IPPs: the upper level's strong-duality and reserve constraints are commented out | not filed | proposed: an issue, and an error for 2+ IPPs until fixed |
+| MPPDC with two or more IPPs: the upper level's strong-duality and reserve constraints are commented out | #77 | issue; 2b adds an error for 2+ IPPs until it's fixed |
 
 ### Step 1 (#68): failure path, diagnostics, settings
 
@@ -46,6 +46,7 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
   - Removed the algorithms whose solve methods were deleted (`LagrangeDecomposition`, `MIQP`, `MPPDCMER`), and the solver keys only they used.
 - **2b:**
   - Remove `IPPGroup` fields nothing reads (Lagrange multipliers, `*_temp` results, `u_*` duals).
+  - Raise an error for `MPPDCMERTransStorage` with two or more IPPs (#77). Not behavior-preserving for such runs, but their results aren't valid today.
   - Named `@expression`s for cumulative capacity, instead of the same sum written out about 90 times.
   - One builder for the dispatch constraints the lower and upper levels share.
   - Split `ipp_cap_upper` into named parts.
