@@ -29,15 +29,6 @@ function _initialize_optimizer_ipopt()
     end
 end
 
-function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Ipopt})
-    ipp_solvers["Lagrange_Sub_Investment_Retirement_Cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        "print_level" => 0,
-        # "tol" => 1e-6,
-        # "max_iter" => 500,
-    )
-end
-
 
 function import_xpress()
     try
@@ -57,18 +48,6 @@ function _initialize_optimizer_xpress()
 end
 
 function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Xpress})
-    ipp_solvers["Lagrange_Sub_Dispatch_Cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        # "OUTPUTLOG" => 0,
-    )
-    ipp_solvers["Lagrange_Feasible_Cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name)
-    )
-    ipp_solvers["solve_agent_problem_ipp_cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        # "Presolve" => 1,
-        # "OUTPUTLOG" => 0,
-    )
     ipp_solvers["solve_agent_problem_ipp_mppdc"] = JuMP.optimizer_with_attributes(
         () -> get_optimizer_for_solver(solver_name),
         # "Aggregate" => 0,
@@ -153,20 +132,6 @@ function _initialize_optimizer_gurobi()
 end
 
 function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Gurobi})
-    ipp_solvers["Lagrange_Sub_Dispatch_Cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        # "OUTPUTLOG" => 0,
-    )
-    ipp_solvers["Lagrange_Feasible_Cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        "Presolve" => 0,
-        # "OUTPUTLOG" => 0,
-    )
-    ipp_solvers["solve_agent_problem_ipp_cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        "Presolve" => 1,
-        # "OUTPUTLOG" => 0,
-    )
     ipp_solvers["solve_agent_problem_ipp_mppdc"] = JuMP.optimizer_with_attributes(
         () -> get_optimizer_for_solver(solver_name),
         "Aggregate" => 0,

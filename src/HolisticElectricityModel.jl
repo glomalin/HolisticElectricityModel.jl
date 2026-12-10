@@ -62,7 +62,7 @@ export NullUseCase
 export DERAdoption, SupplyChoice                                   # types of customer decisions
 export DERAggregation                                              # presence of aggregators
 export StandalonePVOnly, SolarPlusStorageOnly, CompeteDERConfigs   # DER types
-export LagrangeDecomposition, MIQP, MPPDCMER, MPPDCMERTransStorage # ipp algorithms
+export MPPDCMERTransStorage # ipp algorithms
 export MPPDCSettings                                               # ipp MPPDC iteration settings
 
 # HEM Functions
@@ -150,6 +150,8 @@ include("agents/customer_group.jl")
 include("agents/customer_group_der_adoption.jl")
 include("agents/customer_group_supply_choice.jl")
 include("agents/ipp_group.jl")
+include("agents/ipp_group_mppdc_model.jl")
+include("agents/ipp_group_mppdc_solve.jl")
 include("agents/green_developer.jl")
 include("agents/der_aggregator.jl")
 include("agents/local_distribution_rate_maker.jl")
