@@ -20,6 +20,7 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
+| Storage as a subset of one technology set, instead of separate variables | #76 | issue; after #62. 2b's shared dispatch builder works over a technology set to prepare for it |
 
 ### Step 1 (#68): failure path, diagnostics, settings
 
