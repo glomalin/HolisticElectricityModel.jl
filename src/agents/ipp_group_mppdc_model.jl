@@ -184,39 +184,39 @@ function ipp_cap_lower(
     # Variables
     @variable(
         MPPDCMER_lower,
-        y_E_bounds[index_y, ipp.index_p, ipp.index_k_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
+        y_E[index_y, ipp.index_p, ipp.index_k_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
         MPPDCMER_lower,
-        y_C_bounds[index_y, ipp.index_p, ipp.index_k_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
+        y_C[index_y, ipp.index_p, ipp.index_k_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
         MPPDCMER_lower,
-        charge_E_bounds[index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
+        charge_E[index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
         MPPDCMER_lower,
-        discharge_E_bounds[index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
+        discharge_E[index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
         MPPDCMER_lower,
-        charge_C_bounds[index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
+        charge_C[index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
         MPPDCMER_lower,
-        discharge_C_bounds[index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
+        discharge_C[index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
         MPPDCMER_lower,
-        energy_E_bounds[index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
+        energy_E[index_y, ipp.index_p, ipp.index_stor_existing, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
         MPPDCMER_lower,
-        energy_C_bounds[index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
+        energy_C[index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
     @variable(
         MPPDCMER_lower,
-        flow_bounds[index_y, ipp.index_l, model_data.index_d, model_data.index_t]
+        flow[index_y, ipp.index_l, model_data.index_d, model_data.index_t]
     )
 
     # Objective Function
@@ -224,12 +224,12 @@ function ipp_cap_lower(
         sum(
             sum(
                 model_data.omega(d) * delta_t *
-                ((ipp.v_E_my(y, p, k, z, d, t) - ipp.PTC_existing(k)) * y_E_bounds[y, p, k, z, d, t]) for
+                ((ipp.v_E_my(y, p, k, z, d, t) - ipp.PTC_existing(k)) * y_E[y, p, k, z, d, t]) for
                 d in model_data.index_d, t in model_data.index_t, z in model_data.index_z, k in ipp.index_k_existing, p in ipp.index_p
             ) + 
             sum(
                 model_data.omega(d) * delta_t *
-                ((ipp.v_C_my(y, p, k, z, d, t) - ipp.PTC_new_my(y, k)) * y_C_bounds[y, p, k, z, d, t]) for
+                ((ipp.v_C_my(y, p, k, z, d, t) - ipp.PTC_new_my(y, k)) * y_C[y, p, k, z, d, t]) for
                 d in model_data.index_d, t in model_data.index_t, z in model_data.index_z, k in ipp.index_k_new, p in ipp.index_p
             )
             for y in index_y
@@ -238,11 +238,7 @@ function ipp_cap_lower(
     @objective(MPPDCMER_lower, Min, objective_function_lower)
 
     # Constraints
-    vars = (
-        y_E = y_E_bounds, y_C = y_C_bounds, flow = flow_bounds,
-        charge_E = charge_E_bounds, discharge_E = discharge_E_bounds, energy_E = energy_E_bounds,
-        charge_C = charge_C_bounds, discharge_C = discharge_C_bounds, energy_C = energy_C_bounds,
-    )
+    vars = (; y_E, y_C, flow, charge_E, discharge_E, energy_E, charge_C, discharge_C, energy_C)
     capacity = (
         # max to avoid rounding errors
         gen_E = (y, p, k, z, d, t) -> max(0.0, ipp.rho_E_my(p, k, z, d, t) * (
@@ -1677,11 +1673,7 @@ function ipp_cap_upper(
     )
 
     # primal feasible constraints: p_star's capacities are its variables, other IPPs' their plans
-    vars = (
-        y_E = y_E, y_C = y_C, flow = flow,
-        charge_E = charge_E, discharge_E = discharge_E, energy_E = energy_E,
-        charge_C = charge_C, discharge_C = discharge_C, energy_C = energy_C,
-    )
+    vars = (; y_E, y_C, flow, charge_E, discharge_E, energy_E, charge_C, discharge_C, energy_C)
     capacity = (
         gen_E = (y, p, k, z, d, t) -> ipp.rho_E_my(p, k, z, d, t) *
             (p == p_star ? capacity_E[y, k, z] : planned_capacity_E(ipp, model_data, y, p, k, z)),

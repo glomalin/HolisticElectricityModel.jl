@@ -76,7 +76,7 @@ The duals come from `lower` if it solved (and `skip_lower` is false); they are t
 function get_mccormick_bounds(lower, ipp, p_star, model_data; bound_size, skip_lower = false)
     if !skip_lower && termination_status(lower) in (OPTIMAL, LOCALLY_SOLVED)
         @info("Lower-level problem completed successfully. Calculate and save McCormick bound parameters.")
-        year_shift = model_data.year(axes(lower[:y_E_bounds])[1][1]) - model_data.year(first(model_data.index_y))
+        year_shift = model_data.year(axes(lower[:y_E])[1][1]) - model_data.year(first(model_data.index_y))
         duals = Dict(
             term.name => lower_level_duals(lower, term, ipp, p_star, model_data, year_shift)
             for term in MCCORMICK_TERMS
