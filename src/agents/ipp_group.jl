@@ -206,9 +206,13 @@ mutable struct IPPGroup <: AbstractIPPGroup
     # Dual Variables (multi-year)
     miu_my::ParamArray
     LMP_my::ParamArray
+    "Existing generation capacity each IPP retired before the current window (capped at its existing capacity); `update_cumulative!` adds the first year of each finished window"
     x_R_cumu::ParamArray
+    "New generation capacity each IPP built before the current window; `update_cumulative!` adds the first year of each finished window"
     x_C_cumu::ParamArray
+    "As `x_R_cumu`, for existing storage"
     x_stor_R_cumu::ParamArray
+    "As `x_C_cumu`, for new storage"
     x_stor_C_cumu::ParamArray
 
     # Lagrange multiplier
