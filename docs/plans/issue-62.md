@@ -16,12 +16,12 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Run configuration defined once in `src`, with Configurations.jl | #69 | merged; integration test passed |
 | 1. Fix the failure path, add diagnostics and MPPDC settings | #68 | merged |
 | Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
-| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75 | 2a in review, integration check next; 2b after |
+| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75 | 2a in review, integration check identical (job 20294776); 2b in progress on `eh/62-refactor-b` |
 | Build every lower-level solve for the current window's years | not started | after 2b; changes results (see "Years" below) |
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
-| Storage as a subset of one technology set, instead of separate variables | #76 | issue; after #62. 2b's shared dispatch builder works over a technology set to prepare for it |
+| Storage as a subset of one technology set, instead of separate variables | #76 | issue; after #62. 2b's shared dispatch builder takes existing and new storage as two entries of one storage loop, a step towards it |
 | MPPDC with two or more IPPs: the upper level's strong-duality and reserve constraints are commented out | #77 | issue; 2b adds an error for 2+ IPPs until it's fixed |
 
 ### Step 1 (#68): failure path, diagnostics, settings
@@ -48,13 +48,13 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
   - Remove `IPPGroup` fields nothing reads (Lagrange multipliers, `*_temp` results, `u_*` duals).
   - Raise an error for `MPPDCMERTransStorage` with two or more IPPs (#77). Not behavior-preserving for such runs, but their results aren't valid today.
   - Named `@expression`s for cumulative capacity, instead of the same sum written out about 90 times.
-  - One builder for the dispatch constraints the lower and upper levels share.
+  - One builder for the dispatch constraints the lower and upper levels share (`add_dispatch_constraints!`), in the lower level's form (`limit - use >= 0`, every row indexed over `p`), with capacities passed in as functions. The lower model's LP file is byte-identical; the upper's rows are the same after normalizing sense and names (`env/compare_lp.py` in the LP check), but its p_star rows now carry a `p` index and the `*_other_*` names are gone (#78 decision).
   - Split `ipp_cap_upper` into named parts.
   - The loop chooses the years each model is built for and passes them in; the builders stop choosing between `current_year` and `previous_year` themselves, and the loop states the lower level's year shift instead of reading it off a variable's axes. No change in which years are used (see "Years").
   - Lower-level primal and dual objectives as functions in the model file, used by `ipp_calc_duality_gap` and the strong-duality constraint, instead of being written out in the solve file.
   - Order each file top-down: the solve file starts with `solve_agent_problem_ipp_cap`, then its helpers in call order; the model file goes McCormick table, lower level, lower dual, upper level.
 
-**Years.** `ipp.current_year` is the first year of the window the IPP last finished an upper-level solve for. `get_index_y` builds the lower level from it, so a new window's first lower-level solve is the previous year's problem: its load, DG, DER aggregation and fleet. Its duals are then shifted onto the current years. Every later solve in the window uses the current years. Scenario-3's 2027 lower-level IIS is in fact a 2026 problem. 2b makes this explicit without changing it; then a small PR builds every lower-level solve for the current window, with a regression comparison, before #71.
+**Years.** `ipp.current_year` is the first year of the window the IPP last finished an upper-level solve for. `get_index_y` builds the lower level from it, so a new window's first lower-level solve is the previous year's problem: its load, DG, DER aggregation and fleet. Its duals are then shifted onto the current years. Every later solve in the window uses the current years. Scenario-3's 2027 lower-level IIS is in fact a 2026 problem. The two levels also count capacity differently: the lower level subtracts every planned retirement since the run's first year (`sum_since_run_start` of `x_R_my`), while the upper level subtracts retirements within the window plus `x_R_cumu`, the realized retirements before it, which `update_cumulative!` caps at existing capacity. The supply-demand balance also takes different DG capacity: the lower level `customers.total_der_capacity_my_delay_update(y, …)`, refreshed before each IPP solve, the upper level `customers.total_der_capacity_my(cust_year, …)` for every year of the window (both now passed into `add_dispatch_constraints!`). The "Years" PR should check that these agree and, if they do, have the lower level count capacity with the upper level's `planned_capacity_*` helpers (from `x_*_cumu`), dropping `sum_since_run_start` (#78 review). 2b makes this explicit without changing it; then a small PR builds every lower-level solve for the current window, with a regression comparison, before #71.
 
 **Order after step 2.** #71 and step 3 change results, so they come after the refactor, and one baseline serves it and #71. They are also simpler on the new structure: #71 is a change in one place in the now-short loop; the new bound windows (step 3, items 1 and 3) go in the single table-driven dual-window code from 2a; and curtailment (item 2) goes in the dispatch builder 2b shares between the levels.
 

@@ -148,23 +148,12 @@ mutable struct IPPGroup <: AbstractIPPGroup
     # Parameters
     "existing capacity (MW)"
     x_E::ParamArray
-    "fixed cost of existing capacity (\$/MW-yr)"
-    f_E::ParamArray
-    "fixed cost of new capacity (\$/MW-yr)"
-    f_C::ParamArray
     "variable cost of existing capacity (\$/MWh)"
     v_E::ParamArray
     "variable cost of new capacity (\$/MWh)"
     v_C::ParamArray
-    "availability of existing capacity (fraction)"
-    rho_E::ParamArray
-    "availability of new capacity (fraction)"
-    rho_C::ParamArray
-    eximport::ParamArray # net export (MWh)
-    Peak_eximport::ParamScalar
     "Big M Parameter"
     BIGM::ParamScalar{<:Integer}
-    zeta::ParamScalar # offer price factor cap
 
     # Primal Variables
     y_E::ParamArray
@@ -172,9 +161,6 @@ mutable struct IPPGroup <: AbstractIPPGroup
     x_R::ParamArray
     x_C::ParamArray
     miu::ParamArray
-    o_E::ParamArray # offer price of existing capacity ($/MWh)
-    o_C::ParamArray # offer price of new capacity ($/MWh)
-    LMP::ParamArray
 
     # Parameters (multi-year)
     x_E_my::ParamArray # existing capacity (MW)
@@ -217,30 +203,19 @@ mutable struct IPPGroup <: AbstractIPPGroup
     x_C_my::ParamArray
     x_stor_R_my::ParamArray
     x_stor_C_my::ParamArray
-    o_E_my::ParamArray # offer price of existing capacity ($/MWh)
-    o_C_my::ParamArray # offer price of new capacity ($/MWh)
     # Dual Variables (multi-year)
     miu_my::ParamArray
     LMP_my::ParamArray
-    eta_my::ParamArray
-    lambda_my::ParamArray
-    u_y_E_my::ParamArray
-    u_y_C_my::ParamArray
-    u_miu_my::ParamArray
-    u_eta_my::ParamArray
-    u_lambda_my::ParamArray
+    "Existing generation capacity each IPP retired before the current window (capped at its existing capacity); `update_cumulative!` adds the first year of each finished window"
     x_R_cumu::ParamArray
+    "New generation capacity each IPP built before the current window; `update_cumulative!` adds the first year of each finished window"
     x_C_cumu::ParamArray
+    "As `x_R_cumu`, for existing storage"
     x_stor_R_cumu::ParamArray
+    "As `x_C_cumu`, for new storage"
     x_stor_C_cumu::ParamArray
 
     # Lagrange multiplier
-    L_R::ParamArray
-    L_C::ParamArray
-    x_R_my_st1::ParamArray
-    x_C_my_st1::ParamArray
-    x_R_my_st2::ParamArray
-    x_C_my_st2::ParamArray
     # value of objective function
     obj_st1::ParamScalar
     obj_st2::ParamScalar
@@ -249,12 +224,6 @@ mutable struct IPPGroup <: AbstractIPPGroup
     obj_feasible::ParamScalar
 
     #temporary save_results
-    y_E_my_temp::ParamArray
-    y_C_my_temp::ParamArray
-    x_R_my_temp::ParamArray
-    x_C_my_temp::ParamArray
-    miu_my_temp::ParamArray
-    LMP_my_temp::ParamArray
 
     # capacity market parameters
     NetCONE::ParamArray
@@ -264,14 +233,12 @@ mutable struct IPPGroup <: AbstractIPPGroup
     capacity_credit_stor_E_my::ParamArray # capacity credit of existing resources
     capacity_credit_stor_C_my::ParamArray # capacity credit of new resources
     capacity_price::ParamArray # $/MW-yr
-    capacity_price_my_temp::ParamArray
 
     Net_Load_my::ParamArray
     Max_Net_Load_my::ParamArray
     Reserve_req_my::ParamArray
     Capacity_slope_my::ParamArray
     Capacity_intercept_my::ParamArray
-    ucap_temp::ParamArray
     ucap::ParamArray
     ucap_total::ParamArray
 
@@ -323,13 +290,6 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
         description = "minimum and maximum capacity of transmission lines",
     )
 
-    FOMNew = read_param("FOM_new", input_dir, "FOMNewIPP", index_k_new, [index_p, model_data.index_z])
-    CapExNew =
-        read_param("CapEx_new", input_dir, "CapExNewIPP", index_k_new, [index_p, model_data.index_z])
-    LifetimeNew =
-        read_param("Lifetime_new", input_dir, "LifetimeNewIPP", index_k_new, [index_p])
-    LifetimeStorNew =
-        read_param("LifetimeStor_new", input_dir, "LifetimeStorNewIPP", index_stor_new, [index_p])
     debt_ratio = read_param("DebtRatio", input_dir, "DebtRatio", index_p)
     cost_of_debt = read_param("COD", input_dir, "COD", index_p)
     cost_of_equity = read_param("COE", input_dir, "COE", index_p)
@@ -339,21 +299,6 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
             debt_ratio(p) * cost_of_debt(p) * (1 - tax_rate(p)) +
             (1 - debt_ratio(p)) * cost_of_equity(p) for p in index_p
     )
-    CRF = Dict(
-        (p, k) =>
-            atwacc[p] * (1 + atwacc[p])^LifetimeNew(p, k) /
-            ((1 + atwacc[p])^LifetimeNew(p, k) - 1) for p in index_p, k in index_k_new
-    )
-    # TODO: Remove if not being used. Also strange that this is combining FOM and CapEx
-    FixedCostNew = make_keyed_array(index_p, model_data.index_z, index_k_new)
-    for p in index_p, z in model_data.index_z, k in index_k_new
-        FixedCostNew(p, z, k, :) .= FOMNew(p, z, k) + CapExNew(p, z, k) * CRF[p, k]
-    end
-
-    eximport = read_param("eximport", input_dir, "Export", model_data.index_t, [model_data.index_z, model_data.index_d])
-    peak_eximport =
-        ParamScalar("Peak_eximport", findmax(eximport)[1], description = "peak export")
-
     CRF_default = KeyedArray(
         [atwacc[p] * (1 + atwacc[p])^20 / ((1 + atwacc[p])^20 - 1) for p in index_p];
         [get_pair(index_p)]...
@@ -387,8 +332,6 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
             index_k_existing,
             [index_p, model_data.index_z],
         ),
-        read_param("f_E", input_dir, "FixedCostOldIPP", index_k_existing, [index_p, model_data.index_z]),
-        ParamArray("f_C", Tuple(push!(copy([index_p, model_data.index_z]), index_k_new)), FixedCostNew),
         read_param(
             "v_E",
             input_dir,
@@ -403,44 +346,12 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
             model_data.index_t,
             [index_p, index_k_new, model_data.index_z, model_data.index_d],
         ),
-        read_param(
-            "rho_E",
-            input_dir,
-            "AvailabilityOldIPP",
-            model_data.index_t,
-            [index_p, index_k_existing, model_data.index_z, model_data.index_d],
-        ),
-        read_param(
-            "rho_C",
-            input_dir,
-            "AvailabilityNewIPP",
-            model_data.index_t,
-            [index_p, index_k_new, model_data.index_z, model_data.index_d],
-        ),
-        eximport,
-        peak_eximport,
         ParamScalar("BIGM", 1000000),
-        ParamScalar("zeta", 3.0),
         initialize_param("y_E", index_p, index_k_existing, model_data.index_z, model_data.index_d, model_data.index_t),
         initialize_param("y_C", index_p, index_k_new, model_data.index_z, model_data.index_d, model_data.index_t),
         initialize_param("x_R", index_p, index_k_existing, model_data.index_z),
         initialize_param("x_C", index_p, index_k_new, model_data.index_z),
         initialize_param("miu", model_data.index_z, model_data.index_d, model_data.index_t),
-        read_param(
-            "o_E",
-            input_dir,
-            "VariableCostOldIPP",
-            model_data.index_t,
-            [index_p, index_k_existing, model_data.index_z, model_data.index_d],
-        ),
-        read_param(
-            "o_C",
-            input_dir,
-            "VariableCostNewIPP",
-            model_data.index_t,
-            [index_p, index_k_new, model_data.index_z, model_data.index_d],
-        ),
-        initialize_param("LMP", model_data.index_z, model_data.index_d, model_data.index_t),
         read_param(
             "x_E_my",
             input_dir,
@@ -645,106 +556,17 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
         initialize_param("x_C_my", model_data.index_y, index_p, index_k_new, model_data.index_z),
         initialize_param("x_stor_R_my", model_data.index_y, index_p, index_stor_existing, model_data.index_z),
         initialize_param("x_stor_C_my", model_data.index_y, index_p, index_stor_new, model_data.index_z),
-        read_param(
-            "o_E_my",
-            input_dir,
-            "VariableCostOldIPPmy",
-            model_data.index_t,
-            [model_data.index_y, index_p, index_k_existing, model_data.index_z, model_data.index_d],
-        ),
-        read_param(
-            "o_C_my",
-            input_dir,
-            "VariableCostNewIPPmy",
-            model_data.index_t,
-            [model_data.index_y, index_p, index_k_new, model_data.index_z, model_data.index_d],
-        ),
         initialize_param("miu_my", model_data.index_y, model_data.index_z, model_data.index_d, model_data.index_t),
         initialize_param("LMP_my", model_data.index_y, model_data.index_z, model_data.index_d, model_data.index_t),
-        initialize_param(
-            "eta_my",
-            model_data.index_y,
-            index_p,
-            index_k_existing,
-            model_data.index_z,
-            model_data.index_d,
-            model_data.index_t,
-        ),
-        initialize_param(
-            "lambda_my",
-            model_data.index_y,
-            index_p,
-            index_k_new,
-            model_data.index_z,
-            model_data.index_d,
-            model_data.index_t,
-        ),
-        initialize_param(
-            "u_y_E_my",
-            model_data.index_y,
-            index_p,
-            index_k_existing,
-            model_data.index_t,
-        ),
-        initialize_param(
-            "u_y_C_my",
-            model_data.index_y,
-            index_p,
-            index_k_new,
-            model_data.index_t,
-        ),
-        initialize_param("u_miu_my", model_data.index_y, model_data.index_t),
-        initialize_param(
-            "u_eta_my",
-            model_data.index_y,
-            index_p,
-            index_k_existing,
-            model_data.index_t,
-        ),
-        initialize_param(
-            "u_lambda_my",
-            model_data.index_y,
-            index_p,
-            index_k_new,
-            model_data.index_t,
-        ),
         initialize_param("x_R_cumu", index_p, index_k_existing, model_data.index_z),
         initialize_param("x_C_cumu", index_p, index_k_new, model_data.index_z),
         initialize_param("x_stor_R_cumu", index_p, index_stor_existing, model_data.index_z),
         initialize_param("x_stor_C_cumu", index_p, index_stor_new, model_data.index_z),
-        initialize_param("L_R", model_data.index_y, index_k_existing, value = 0.0),
-        initialize_param("L_C", model_data.index_y, index_k_new, value = 0.0),
-        initialize_param("x_R_my_st1", model_data.index_y, index_k_existing),
-        initialize_param("x_C_my_st1", model_data.index_y, index_k_new),
-        initialize_param("x_R_my_st2", model_data.index_y, index_k_existing),
-        initialize_param("x_C_my_st2", model_data.index_y, index_k_new),
         ParamScalar("obj_st1", 1.0),
         ParamScalar("obj_st2", 1.0),
         ParamScalar("obj_lower_bound", -Inf),
         ParamScalar("obj_upper_bound", Inf),
         ParamScalar("obj_feasible", -Inf),
-        initialize_param(
-            "y_E_my_temp",
-            model_data.index_y,
-            index_p,
-            index_k_existing,
-            model_data.index_z,
-            model_data.index_d,
-            model_data.index_t,
-        ),
-        initialize_param(
-            "y_C_my_temp",
-            model_data.index_y,
-            index_p,
-            index_k_new,
-            model_data.index_z,
-            model_data.index_d,
-            model_data.index_t,
-        ),
-        initialize_param("x_R_my_temp", model_data.index_y, index_p, index_k_existing, model_data.index_z),
-        initialize_param("x_C_my_temp", model_data.index_y, index_p, index_k_new, model_data.index_z),
-        initialize_param("miu_my_temp", model_data.index_y, model_data.index_z, model_data.index_d, model_data.index_t),
-        initialize_param("LMP_my_temp", model_data.index_y, model_data.index_z, model_data.index_d, model_data.index_t),
         NetCONE,
         DC_length,
         read_param(
@@ -776,13 +598,11 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
             [model_data.index_y, model_data.index_z],
         ),
         initialize_param("capacity_price", model_data.index_y),
-        initialize_param("capacity_price_my_temp", model_data.index_y),
         initialize_param("Net_Load_my", model_data.index_y, model_data.index_z, model_data.index_d, model_data.index_t),
         initialize_param("Max_Net_Load_my", model_data.index_y, model_data.index_z),
         initialize_param("Reserve_req_my", model_data.index_y, model_data.index_z),
         initialize_param("Capacity_slope_my", model_data.index_y),
         initialize_param("Capacity_intercept_my", model_data.index_y),
-        initialize_param("ucap_temp", model_data.index_y, index_p),
         initialize_param("ucap", model_data.index_y, index_p),
         initialize_param("ucap_total", model_data.index_y),
         read_param("RPS", input_dir, "RPS", model_data.index_y),
@@ -904,6 +724,13 @@ function solve_agent_problem!(
     update_results::Bool,
     output_intermediate_results::Bool
 )
+    if length(ipp.index_p) > 1
+        # The upper level's strong-duality and planning-reserve constraints for two or more IPPs
+        # are commented out, so it would solve a looser problem and report it as an equilibrium.
+        error("The MPPDC IPP model supports only one IPP, but the data has $(length(ipp.index_p)) " *
+              "($(join(ipp.index_p, ", "))). See issue #77.")
+    end
+
     diff = 0.0
 
     for p in ipp.index_p
