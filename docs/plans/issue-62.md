@@ -16,7 +16,7 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Run configuration defined once in `src`, with Configurations.jl | #69 | merged; integration test passed |
 | 1. Fix the failure path, add diagnostics and MPPDC settings | #68 | merged |
 | Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
-| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75 | 2a in review, integration check next; 2b after |
+| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75 | 2a in review, integration check identical (job 20294776); 2b in progress on `eh/62-refactor-b` |
 | Build every lower-level solve for the current window's years | not started | after 2b; changes results (see "Years" below) |
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
