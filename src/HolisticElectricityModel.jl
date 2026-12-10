@@ -62,10 +62,12 @@ export NullUseCase
 export DERAdoption, SupplyChoice                                   # types of customer decisions
 export DERAggregation                                              # presence of aggregators
 export StandalonePVOnly, SolarPlusStorageOnly, CompeteDERConfigs   # DER types
-export LagrangeDecomposition, MIQP, MPPDCMER, MPPDCMERTransStorage # ipp algorithms
+export MPPDCMERTransStorage # ipp algorithms
+export MPPDCSettings                                               # ipp MPPDC iteration settings
 
 # HEM Functions
 export run_hem
+export HEMConfig, load_config, save_config
 export solve_equilibrium_problem!
 export solve_agent_problem!
 export save_results
@@ -100,6 +102,7 @@ using DataFrames
 using DataStructures
 using Logging
 using JuMP
+using Configurations
 using XLSX
 using DelimitedFiles
 using Statistics
@@ -139,6 +142,7 @@ include("types.jl")
 include("utils.jl")
 include("run_info.jl")
 
+include("config_checks.jl")
 include("agents/common.jl")
 include("agents/regulator.jl")
 include("agents/utility.jl")
@@ -146,11 +150,14 @@ include("agents/customer_group.jl")
 include("agents/customer_group_der_adoption.jl")
 include("agents/customer_group_supply_choice.jl")
 include("agents/ipp_group.jl")
+include("agents/ipp_group_mppdc_model.jl")
+include("agents/ipp_group_mppdc_solve.jl")
 include("agents/green_developer.jl")
 include("agents/der_aggregator.jl")
 include("agents/local_distribution_rate_maker.jl")
 include("agents/local_distribution_customer.jl")
 include("agents/distribution_utility.jl")
 include("run_hem.jl")
+include("config.jl")
 
 end # module

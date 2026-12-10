@@ -1,3 +1,8 @@
+# HEM run configuration template. Every setting is listed, with commented-out lines for
+# optional ones. The "Configuration reference" page of the documentation lists each setting's
+# type, default and allowed values; it is generated from the config section types in src/.
+# Agent sections the chosen HEMOptions.market_structure doesn't use are ignored.
+#
 # ------------------------------------------------------------------------------
 # Data Selection
 # ------------------------------------------------------------------------------
@@ -6,12 +11,10 @@ DataSelection:
   # Specify the path to the inputs for the model. If using HolisticElectricityModelData.jl, it should point to the test case folder under runs/.
   # If on Windows, enter paths like "C:\\projects\\HolisticElectricityModelData.jl\\runs\\..."
   input_path: "../HolisticElectricityModelData.jl/runs/ba_6_base_2020_future_15_ipps_1/"
-  # The base year for the simulation (as set in the input data). If not specified, it defaults to 2020.
-  # If you are using a data set with a different base year, you can specify it here.
-  year_start: 2020
-  # Number of hours per representative hour. If not specified, it defaults to 4.
-  # This means that each representative hour represents 4 hours of real time.
-  delta_t: 4
+  # NOT USED YET: HEM assumes a base year of 2020 and 4 hours per representative hour.
+  # These describe the input data and will be read from it instead (issue #50).
+  # year_start: 2020
+  # delta_t: 4
   # Path to the stage 1 results directory if running in stage 2
   stage_1_results_path: "../HolisticElectricityModelData.jl/runs/ba_6_base_2020_future_15_ipps_1/Results/"
 
@@ -70,12 +73,23 @@ Regulator:
   allowed_return_on_investment : 0.112
 
 # ------------------------------------------------------------------------------
-# Independent Power Producer (IPP) options
+# Independent Power Producer (IPP) options (market_structure: "WM" only)
 # ------------------------------------------------------------------------------
 
 IPPGroup:
   # CHOOSE ONE
-  ipp_algorithm: "MPPDCMERTransStorage" # "LagrangeDecomposition", "MPPDCMER", "MIQP"
+  ipp_algorithm: "MPPDCMERTransStorage" # the only algorithm - see git history for other options
+  # OPTIONAL: settings for the MPPDC iteration (MPPDCMERTransStorage), shown with their defaults.
+  # Any setting left out keeps its default.
+  # mppdc:
+  #   max_iter: 10
+  #   preferred_duality_gap: 0.05
+  #   acceptable_duality_gap: 0.2
+  #   initial_bound_size: 0.3
+  #   bound_adjust: 0.5
+  #   max_bound_size: 0.9
+  #   max_build: 500.0
+  #   check_lower_dual: false
 
 # ------------------------------------------------------------------------------
 # Customer options
@@ -90,6 +104,17 @@ CustomerGroup:
 DERAggregator:
   # CHOOSE AN INTEGER 1:5
   incentive_curve: 1
-  # CHOOSE A FRACTION [0,1]
-  frac_viu_cost_savings_as_revenue: 0.5
+  # CHOOSE A FRACTION [0,1]; defaults to 0.1
+  frac_viu_cost_savings_as_revenue: 0.1
   
+
+# ------------------------------------------------------------------------------
+# Local distribution rate maker options (market_structure: "LocalDistributionAndDER" only;
+# also set DataSelection.stage_1_results_path). Same settings as Regulator.
+# ------------------------------------------------------------------------------
+# LocalDistributionRateMaker:
+#   rate_design: "FlatRate" # "TOU"
+#   net_metering_policy: "ExcessRetailRate" # "ExcessMarginalCost", "ExcessZero"
+#   tou_suffix: "NE2025" # "NE2035"
+#   planning_reserve_margin: 0.129
+#   allowed_return_on_investment: 0.112
