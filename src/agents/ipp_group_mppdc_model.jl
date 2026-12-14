@@ -254,22 +254,10 @@ function ipp_cap_lower(
     )
 
     # Objective Function
-    objective_function_lower = begin
-        sum(
-            sum(
-                model_data.omega(d) * delta_t *
-                ((ipp.v_E_my(y, p, k, z, d, t) - ipp.PTC_existing(k)) * y_E[y, p, k, z, d, t]) for
-                d in model_data.index_d, t in model_data.index_t, z in model_data.index_z, k in ipp.index_k_existing, p in ipp.index_p
-            ) + 
-            sum(
-                model_data.omega(d) * delta_t *
-                ((ipp.v_C_my(y, p, k, z, d, t) - ipp.PTC_new_my(y, k)) * y_C[y, p, k, z, d, t]) for
-                d in model_data.index_d, t in model_data.index_t, z in model_data.index_z, k in ipp.index_k_new, p in ipp.index_p
-            )
-            for y in index_y
-        )
-    end
-    @objective(MPPDCMER_lower, Min, objective_function_lower)
+    @objective(
+        MPPDCMER_lower, Min,
+        sum(lower_primal_objective(MPPDCMER_lower, ipp, model_data, delta_t, y_E, y_C, y) for y in index_y),
+    )
 
     # Constraints
     vars = (; y_E, y_C, flow, charge_E, discharge_E, energy_E, charge_C, discharge_C, energy_C)
@@ -1678,31 +1666,13 @@ function add_upper_primal_feasibility!(
 end
 
 """
-Strong duality: the lower level's primal objective equals its dual objective, with the bilinear
-dual × p_star capacity terms replaced by the McCormick product variables (`mce_*`).
+The lower level's primal objective in year `y`: the cost of every IPP's dispatch `y_E` and `y_C`,
+net of production tax credits. The lower level minimizes it; the upper level's strong-duality
+constraint and `ipp_calc_duality_gap` use it with the upper level's copies of `y_E` and `y_C`.
 """
-function add_strong_duality!(
-    WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year,
-)
-    (;
-        y_E, y_C, miu, eta, lambda, iota_min, iota_max, psi_E, theta_E_energy,
-        theta_E_discharge, theta_E_charge, pi_E_discharge, pi_E_charge, kappa_E, psi_C,
-        theta_C_energy, theta_C_discharge, theta_C_charge, pi_C_discharge, pi_C_charge,
-        kappa_C, mce_eta_x_R_p_star, mce_lambda_x_C_p_star,
-        mce_theta_E_energy_x_stor_R_p_star, mce_theta_E_discharge_x_stor_R_p_star,
-        mce_theta_E_charge_x_stor_R_p_star, mce_pi_E_charge_x_stor_R_p_star,
-        mce_kappa_E_x_stor_R_p_star, mce_theta_C_energy_x_stor_C_p_star,
-        mce_theta_C_discharge_x_stor_C_p_star, mce_theta_C_charge_x_stor_C_p_star,
-        mce_pi_C_charge_x_stor_C_p_star, mce_kappa_C_x_stor_C_p_star,
-    ) = registered(WMDER_IPP)
-    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
-
-    # Only one IPP is supported (#77); see git history for the earlier multi-IPP draft.
-    @constraint(
-        WMDER_IPP,
-        Eq_strong_duality[
-            y in model_data.index_y
-        ],
+function lower_primal_objective(model, ipp, model_data, delta_t, y_E, y_C, y)
+    return @expression(
+        model,
         sum(
             model_data.omega(d) * delta_t *
             ((ipp.v_E_my(y, p, k, z, d, t) - ipp.PTC_existing(k)) * y_E[y, p, k, z, d, t]) for
@@ -1712,7 +1682,29 @@ function add_strong_duality!(
             model_data.omega(d) * delta_t *
             ((ipp.v_C_my(y, p, k, z, d, t) - ipp.PTC_new_my(y, k)) * y_C[y, p, k, z, d, t]) for
             d in model_data.index_d, t in model_data.index_t, z in model_data.index_z, k in ipp.index_k_new, p in ipp.index_p
-        ) == 
+        )
+    )
+end
+
+"""
+The lower level's dual objective in year `y`, as the upper level writes it: in `model`'s dual
+variables (`miu`, `eta`, ...), with every IPP's capacity from its plan except `p_star`'s, whose
+capacity terms are `p_star_product(term_name, y, tech, z, d, t)`, the product of the term's dual
+and p_star's capacity variable. The strong-duality constraint passes `relaxed_products` (the
+McCormick variables); `ipp_calc_duality_gap` passes `exact_products`.
+"""
+function lower_dual_objective(
+    model, ipp, p_star, model_data, customers, der_aggregator, green_developer, cust_year, dera_year,
+    p_star_product, y,
+)
+    (;
+        miu, eta, lambda, iota_min, iota_max, psi_E, theta_E_energy, theta_E_discharge,
+        theta_E_charge, pi_E_discharge, pi_E_charge, kappa_E, psi_C, theta_C_energy,
+        theta_C_discharge, theta_C_charge, pi_C_discharge, pi_C_charge, kappa_C,
+    ) = registered(model)
+    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
+    return @expression(
+        model,
         sum(
             miu[y, z, d, t] * (
                 sum(
@@ -1743,7 +1735,7 @@ function add_strong_duality!(
                 ) for p in ipp.index_p, k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) -
             sum(
-                ipp.rho_E_my(p_star, k, z, d, t) * mce_eta_x_R_p_star[y, k, z, d, t] 
+                ipp.rho_E_my(p_star, k, z, d, t) * p_star_product(:eta, y, k, z, d, t) 
                 for k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) - 
@@ -1754,7 +1746,7 @@ function add_strong_duality!(
                 for p in ipp.index_p, k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) +
             sum(
-                ipp.rho_C_my(p_star, k, z, d, t) * mce_lambda_x_C_p_star[y, k, z, d, t] 
+                ipp.rho_C_my(p_star, k, z, d, t) * p_star_product(:lambda, y, k, z, d, t) 
                 for k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) + 
@@ -1770,7 +1762,7 @@ function add_strong_duality!(
                 ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) -
             sum(
-                ipp.stor_duration_existing(s) * mce_theta_E_energy_x_stor_R_p_star[y, s, z, d, t] 
+                ipp.stor_duration_existing(s) * p_star_product(:theta_E_energy, y, s, z, d, t) 
                 for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) - 
@@ -1782,7 +1774,7 @@ function add_strong_duality!(
                 ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) -
             sum(
-                ipp.rte_stor_E_my(y, p_star, z, s) * mce_theta_E_discharge_x_stor_R_p_star[y, s, z, d, t] 
+                ipp.rte_stor_E_my(y, p_star, z, s) * p_star_product(:theta_E_discharge, y, s, z, d, t) 
                 for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) - 
@@ -1794,7 +1786,7 @@ function add_strong_duality!(
                 ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) -
             sum(
-                mce_theta_E_charge_x_stor_R_p_star[y, s, z, d, t] 
+                p_star_product(:theta_E_charge, y, s, z, d, t) 
                 for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) - 
@@ -1806,7 +1798,7 @@ function add_strong_duality!(
                 ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) -
             sum(
-                ipp.stor_duration_existing(s) * mce_pi_E_charge_x_stor_R_p_star[y, s, z, d, t] 
+                ipp.stor_duration_existing(s) * p_star_product(:pi_E_charge, y, s, z, d, t) 
                 for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) - 
@@ -1818,7 +1810,7 @@ function add_strong_duality!(
                 ) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) -
             sum(
-                mce_kappa_E_x_stor_R_p_star[y, s, z, d, t] 
+                p_star_product(:kappa_E, y, s, z, d, t) 
                 for s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) - 
@@ -1829,7 +1821,7 @@ function add_strong_duality!(
                 for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) +
             sum(
-                ipp.stor_duration_new(s) * mce_theta_C_energy_x_stor_C_p_star[y, s, z, d, t] 
+                ipp.stor_duration_new(s) * p_star_product(:theta_C_energy, y, s, z, d, t) 
                 for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) - 
@@ -1840,7 +1832,7 @@ function add_strong_duality!(
                 for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) +
             sum(
-                ipp.rte_stor_C_my(y, p_star, z, s) * mce_theta_C_discharge_x_stor_C_p_star[y, s, z, d, t] 
+                ipp.rte_stor_C_my(y, p_star, z, s) * p_star_product(:theta_C_discharge, y, s, z, d, t) 
                 for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) - 
@@ -1850,7 +1842,7 @@ function add_strong_duality!(
                 for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) +
             sum(
-                mce_theta_C_charge_x_stor_C_p_star[y, s, z, d, t] 
+                p_star_product(:theta_C_charge, y, s, z, d, t) 
                 for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) - 
@@ -1861,7 +1853,7 @@ function add_strong_duality!(
                 for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) +
             sum(
-                ipp.stor_duration_new(s) * mce_pi_C_charge_x_stor_C_p_star[y, s, z, d, t] 
+                ipp.stor_duration_new(s) * p_star_product(:pi_C_charge, y, s, z, d, t) 
                 for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) - 
@@ -1871,7 +1863,7 @@ function add_strong_duality!(
                 for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) +
             sum(
-                mce_kappa_C_x_stor_C_p_star[y, s, z, d, t] 
+                p_star_product(:kappa_C, y, s, z, d, t) 
                 for s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             )
         ) + 
@@ -1886,7 +1878,41 @@ function add_strong_duality!(
         sum(pi_C_discharge[y, p, s, z, d, model_data.index_t.elements[1]] * ipp.initial_energy_new_my(y, p, s, z, d)
             for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d) + 
         sum(pi_C_charge[y, p, s, z, d, model_data.index_t.elements[1]] * ipp.initial_energy_new_my(y, p, s, z, d)
-            for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d)    
+            for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d)
+    )
+end
+
+"Products of a McCormick term's dual and p_star's capacity, as the variables that relax them."
+function relaxed_products(model)
+    products = Dict(term.name => model[product_variable_name(term)] for term in MCCORMICK_TERMS)
+    return (name, y, i, z, d, t) -> products[name][y, i, z, d, t]
+end
+
+"Products of a McCormick term's dual and p_star's capacity, as the products themselves."
+function exact_products(model, p_star)
+    duals = Dict(term.name => model[term.name] for term in MCCORMICK_TERMS)
+    capacities = Dict(term.name => model[Symbol(term.capacity, "_mce")] for term in MCCORMICK_TERMS)
+    return (name, y, i, z, d, t) -> duals[name][y, p_star, i, z, d, t] * capacities[name][y, i, z]
+end
+
+"""
+Strong duality: the lower level's primal objective equals its dual objective, with the bilinear
+dual × p_star capacity terms replaced by the McCormick product variables (`mce_*`).
+"""
+function add_strong_duality!(
+    WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year,
+)
+    (; y_E, y_C) = registered(WMDER_IPP)
+    products = relaxed_products(WMDER_IPP)
+    # Only one IPP is supported (#77); see git history for the earlier multi-IPP draft.
+    @constraint(
+        WMDER_IPP,
+        Eq_strong_duality[y in model_data.index_y],
+        lower_primal_objective(WMDER_IPP, ipp, model_data, delta_t, y_E, y_C, y) ==
+        lower_dual_objective(
+            WMDER_IPP, ipp, p_star, model_data, customers, der_aggregator, green_developer,
+            cust_year, dera_year, products, y,
+        )
     )
     return
 end
