@@ -91,6 +91,10 @@ The limits are data, so there are no new McCormick terms. Each solve logs the lo
 - `lost_load_curtailment.csv`, from the saved upper-level solution;
 - `lost_load_curtailment_lower.csv`, from the lower-level solve whose duals set that solution's McCormick bounds, moved to the window's years. For `lower_only` slacks this is the only record, since the upper level has none.
 
+Later, to consider:
+- **Green-tech curtailment cost.** For now it's a flat setting (default 0). The green-developer PPA price (`ppa_my`) doesn't fit: it levelizes sunk CapEx and FOM over subscribed MWh, is indexed by year and customer type rather than technology, and is set only for each year's new vintage. A consistent alternative is what the model already implies for the same technologies when the IPP owns them: curtailing gives up `PTC_new − v_C` per MWh (about the PTC for wind; possibly negative for biopower, which saves fuel). That needs green curtailment per technology, `(y, j, z, d, t)`, and perhaps a floor at 0 (#80 discussion).
+- **Curtailment in the other agents.** The regulator's rates and DG compensation, customers' DER adoption and supply choice, and the green developer's PPA price all assume DG and green-tech output is fully delivered. Curtailment in the saved (upper-level) solution should feed back to them: less PV output for bills and adoption, less green output for subscriptions. With the defaults only green-tech curtailment can be in that solution (DG curtailment is `lower_only`); `lost_load_curtailment.csv` shows whether it is. It's a separate follow-up after the Years PR, not part of it: the Years PR is about what the IPP reads, while this is what other agents read from it, with its own design questions (who bears curtailment, whether it's compensated).
+
 DER aggregator PV and other IPP generation need no slack: their dispatch can go to zero, so their curtailment is available capacity times availability less `y_E`/`y_C`.
 
 Checks:
