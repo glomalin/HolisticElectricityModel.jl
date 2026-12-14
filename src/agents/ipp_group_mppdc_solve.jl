@@ -45,6 +45,7 @@ function solve_agent_problem_ipp_cap(
     WMDER_IPP = nothing
     upper_level_ever_solved = false
     lower_level_conflict_reported = false
+    bounds_lower = nothing
 
     # The first lower-level solve uses the previous year's DER capacities; the upper level, and
     # any later lower-level solves, use the current year's.
@@ -97,6 +98,10 @@ function solve_agent_problem_ipp_cap(
             der_aggregator.current_year, customers.current_year,
         )
 
+        if !skip_lower && termination_status(MPPDCMER_lower) in (OPTIMAL, LOCALLY_SOLVED)
+            # the lower level whose duals set this iteration's McCormick bounds
+            bounds_lower = (model = MPPDCMER_lower, years = lower_years)
+        end
         mcbnds = get_mccormick_bounds(
             MPPDCMER_lower, lower_years, ipp, p_star, model_data;
             bound_size = bound_size, skip_lower = skip_lower,
@@ -130,7 +135,7 @@ function solve_agent_problem_ipp_cap(
 
             ipp_cap_save_results(
                 WMDER_IPP, ipp, p_star, model_data, delta_t,
-                customers, der_aggregator, green_developer, regulator
+                customers, der_aggregator, green_developer, regulator, bounds_lower,
             )
         end
 
@@ -501,7 +506,7 @@ end
 
 function ipp_cap_save_results(
     WMDER_IPP, ipp, p_star, model_data, delta_t,
-    customers, der_aggregator, green_developer, regulator
+    customers, der_aggregator, green_developer, regulator, bounds_lower,
 )
     cust_year = customers.current_year
     dera_year = der_aggregator.current_year
@@ -544,6 +549,12 @@ function ipp_cap_save_results(
     for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
         ipp.LMP_my(y, z, d, t, :) .= ipp.miu_my(y, z, d, t) / (model_data.omega(d) * delta_t)
     end
+    save_balance_slacks!(ipp.balance_slack_my, WMDER_IPP, model_data, 0)
+    # without a lower-level solve in this call (the bounds reused earlier duals), zeros
+    save_balance_slacks!(
+        ipp.balance_slack_lower_my, isnothing(bounds_lower) ? nothing : bounds_lower.model,
+        model_data, isnothing(bounds_lower) ? 0 : bounds_lower.years.year_shift,
+    )
 
     for y in model_data.index_y,
         p in ipp.index_p,
@@ -736,6 +747,20 @@ function ipp_cap_save_results(
                 for p in ipp.index_p, d in model_data.index_d, t in model_data.index_t
             )
     end
+end
+
+"""
+Save the lost load and curtailment (MWh) in the solved `model` to `param`, for the window's
+years; slacks not in `model` get zero. The model's years are the window's shifted by
+`year_shift` (see `lower_level_years`). With `model = nothing`, all zero.
+"""
+function save_balance_slacks!(param, model, model_data, year_shift)
+    in_model = isnothing(model) ? Set{Symbol}() : Set(s.name for s in model.ext[:balance_slacks])
+    for y in model_data.index_y, name in BALANCE_SLACK_NAMES, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+        model_y = Symbol(Int(model_data.year(y) + year_shift))
+        param(y, name, z, d, t, :) .= name in in_model ? value(model[name][model_y, z, d, t]) : 0.0
+    end
+    return
 end
 
 """

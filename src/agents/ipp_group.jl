@@ -15,6 +15,9 @@ const IPP_ALGORITHM_MAP = Dict(
 "The solves a lost-load or curtailment setting of `MPPDCSettings` can allow it in (see `BalanceSlack`)."
 const BALANCE_SLACK_MODES = ["never", "lower_only", "always"]
 
+"The balance slacks (see `BalanceSlack`): lost load and the curtailment of each fixed injection."
+const BALANCE_SLACK_NAMES = [:lost_load, :curtail_green_tech, :curtail_imports, :curtail_dg]
+
 """
 Settings for the MPPDC McCormick-envelope iteration used with `IPPOptions{MPPDCMERTransStorage}`.
 This struct is both the `IPPGroup.mppdc` config section and the settings the model uses.
@@ -235,6 +238,10 @@ mutable struct IPPGroup <: AbstractIPPGroup
     # Dual Variables (multi-year)
     miu_my::ParamArray
     LMP_my::ParamArray
+    "Lost load and curtailment (MWh) by balance slack (see `BalanceSlack`), in the saved upper-level solution; zero for slacks not in the upper level"
+    balance_slack_my::ParamArray
+    "The same in the lower-level solve whose duals set the saved solution's McCormick bounds, moved to the window's years"
+    balance_slack_lower_my::ParamArray
     "Existing generation capacity each IPP retired before the current window (capped at its existing capacity); `update_cumulative!` adds the first year of each finished window"
     x_R_cumu::ParamArray
     "New generation capacity each IPP built before the current window; `update_cumulative!` adds the first year of each finished window"
@@ -317,6 +324,12 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
         Symbol.(["min", "max"]),
         prose_name = "min_max",
         description = "minimum and maximum capacity of transmission lines",
+    )
+    index_balance_slack = Dimension(
+        "index_balance_slack",
+        copy(BALANCE_SLACK_NAMES),
+        prose_name = "balance slack",
+        description = "lost load and the curtailment of each fixed injection in the supply-demand balance",
     )
 
     debt_ratio = read_param("DebtRatio", input_dir, "DebtRatio", index_p)
@@ -587,6 +600,8 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
         initialize_param("x_stor_C_my", model_data.index_y, index_p, index_stor_new, model_data.index_z),
         initialize_param("miu_my", model_data.index_y, model_data.index_z, model_data.index_d, model_data.index_t),
         initialize_param("LMP_my", model_data.index_y, model_data.index_z, model_data.index_d, model_data.index_t),
+        initialize_param("balance_slack_my", model_data.index_y, index_balance_slack, model_data.index_z, model_data.index_d, model_data.index_t),
+        initialize_param("balance_slack_lower_my", model_data.index_y, index_balance_slack, model_data.index_z, model_data.index_d, model_data.index_t),
         initialize_param("x_R_cumu", index_p, index_k_existing, model_data.index_z),
         initialize_param("x_C_cumu", index_p, index_k_new, model_data.index_z),
         initialize_param("x_stor_R_cumu", index_p, index_stor_existing, model_data.index_z),
@@ -831,6 +846,18 @@ function save_results(
         [:Year, :Zone, :Day, :Time],
         :MarginalCost,
         joinpath(export_file_path, "LMP.csv"),
+    )
+    save_param(
+        ipps.balance_slack_my.values,
+        [:Year, :Slack, :Zone, :Day, :Time],
+        :Energy_MWh,
+        joinpath(export_file_path, "lost_load_curtailment.csv"),
+    )
+    save_param(
+        ipps.balance_slack_lower_my.values,
+        [:Year, :Slack, :Zone, :Day, :Time],
+        :Energy_MWh,
+        joinpath(export_file_path, "lost_load_curtailment_lower.csv"),
     )
     save_param(
         ipps.charge_E_my.values,

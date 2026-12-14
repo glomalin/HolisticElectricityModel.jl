@@ -86,6 +86,34 @@ end
     @test all(isapprox.(objectives(3.0), 3))             # neither
 end
 
+@testset "balance slacks: save_balance_slacks!" begin
+    y2021, y2022 = Symbol("2021"), Symbol("2022")
+    model_data = (
+        index_y = [y2022], index_z = [:z1], index_d = [:d1], index_t = [:t1],
+        year = y -> parse(Int, string(y)),
+    )
+    dim(name, elements) = HEM.Dimension(name, elements)
+    param() = HEM.initialize_param(
+        "balance_slack_my", dim("index_y", [y2021, y2022]), dim("index_balance_slack", copy(HEM.BALANCE_SLACK_NAMES)),
+        dim("index_z", [:z1]), dim("index_d", [:d1]), dim("index_t", [:t1]),
+    )
+    # a solved lower level built for the previous year (year_shift = -1), with 3 MWh of lost load
+    model = Model(HiGHS.Optimizer)
+    set_silent(model)
+    @variable(model, 3 <= lost_load[[y2021], [:z1], [:d1], [:t1]] <= 3)
+    model.ext[:balance_slacks] = [HEM.BalanceSlack(:lost_load, "lower_only", 1.0, 1.0, nothing)]
+    optimize!(model)
+
+    saved = param()
+    HEM.save_balance_slacks!(saved, model, model_data, -1)
+    @test saved(y2022, :lost_load, :z1, :d1, :t1) == 3.0  # moved to the window's year
+    @test saved(y2022, :curtail_dg, :z1, :d1, :t1) == 0.0  # not in the model
+    @test saved(y2021, :lost_load, :z1, :d1, :t1) == 0.0   # outside the window: untouched
+
+    HEM.save_balance_slacks!(saved, nothing, model_data, 0)
+    @test saved(y2022, :lost_load, :z1, :d1, :t1) == 0.0
+end
+
 @testset "remaining_existing_capacity" begin
     @test HEM.remaining_existing_capacity(10.0, 4.0, :ipp1, :gas, :z1) == 6.0
     # rounding error is treated as zero

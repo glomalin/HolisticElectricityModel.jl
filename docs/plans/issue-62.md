@@ -87,7 +87,11 @@ The slacks are a table (`BalanceSlack`), like the McCormick terms. In the upper 
 - the dual objective's `− nu·limit` terms, in strong duality and the gap;
 - the same terms, plus the slack costs, in the upper objective's linearized profit term.
 
-The limits are data, so there are no new McCormick terms. Each solve logs the lost load and curtailment it uses. Saving them as results waits until the slacks show up in runs.
+The limits are data, so there are no new McCormick terms. Each solve logs the lost load and curtailment it uses. They are written out, by slack, zone and hour:
+- `lost_load_curtailment.csv`, from the saved upper-level solution;
+- `lost_load_curtailment_lower.csv`, from the lower-level solve whose duals set that solution's McCormick bounds, moved to the window's years. For `lower_only` slacks this is the only record, since the upper level has none.
+
+DER aggregator PV and other IPP generation need no slack: their dispatch can go to zero, so their curtailment is available capacity times availability less `y_E`/`y_C`.
 
 Checks:
 - with every mode `never`, the LP files are byte-identical to 2c's;
