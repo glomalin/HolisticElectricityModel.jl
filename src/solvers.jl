@@ -12,6 +12,15 @@ end
 
 get_new_jump_model(hem_solver::AnySolver) = make_jump_model(hem_solver.attributes)
 
+"""
+The model's named variables, expressions and constraints as a NamedTuple, so a function can
+unpack the ones it uses by name: `(; x_R, eta) = registered(WMDER_IPP)`. JuMP registers every
+named `@variable`, `@expression` and `@constraint` in the model's object dictionary (the
+`model[:x_R]` lookup); this turns that dictionary into a NamedTuple, and `(; a, b) = nt` is
+Julia's destructuring by field name.
+"""
+registered(model) = (; object_dictionary(model)...)
+
 function import_ipopt()
     try
         @eval Main begin
