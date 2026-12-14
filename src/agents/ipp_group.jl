@@ -47,23 +47,23 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
     check_lower_dual::Bool = false
     "When lost load (unserved demand) is allowed: `never`; `lower_only`, in the lower-level solves that set the McCormick bounds but not in the upper level, so the IPP's decision serves all load; or `always`."
     lost_load::String = "lower_only"
-    "Value of lost load (\$/MWh): the cost of each MWh of lost load."
+    "Value of lost load (\$/MWh): the cost of each MWh of lost load. At least 0: lost load has no limit, so a negative value would make the lower level unbounded."
     value_of_lost_load::Float64 = 10000.0
     "When fixed exports (the positive part of net exports) can go undelivered: `never`, `lower_only` or `always` (see `lost_load`)."
     curtail_exports::String = "lower_only"
-    "Cost (\$/MWh) of each MWh of exports not delivered: below `value_of_lost_load`, so exports go before native load, and above generators' variable costs, so they aren't dropped to save fuel."
+    "Cost (\$/MWh) of each MWh of exports not delivered: below `value_of_lost_load`, so exports go before native load, and above generators' variable costs, so they aren't dropped to save fuel. May be negative, as a credit."
     export_curtailment_cost::Float64 = 1000.0
     "When green-technology subscription output can be curtailed: `never`, `lower_only` or `always` (see `lost_load`)."
     curtail_green_tech::String = "always"
-    "Cost (\$/MWh) of curtailing green-technology subscription output."
+    "Cost (\$/MWh) of curtailing green-technology subscription output. May be negative, as a credit for curtailing."
     green_tech_curtailment_cost::Float64 = 0.0
     "When fixed imports (the negative part of net exports) can be curtailed: `never`, `lower_only` or `always` (see `lost_load`)."
     curtail_imports::String = "lower_only"
-    "Cost (\$/MWh) of curtailing imports."
+    "Cost (\$/MWh) of curtailing imports. May be negative, as a credit for curtailing."
     import_curtailment_cost::Float64 = 0.0
     "When customer PV can be curtailed: `never`, `lower_only` or `always` (see `lost_load`). PV that the DER aggregator dispatches is not included."
     curtail_dg::String = "lower_only"
-    "Cost (\$/MWh) of curtailing customer PV."
+    "Cost (\$/MWh) of curtailing customer PV. May be negative, as a credit for curtailing."
     dg_curtailment_cost::Float64 = 0.0
     "If set, only customer PV adopted in this year or later can be curtailed (as under a policy requiring new systems to be curtailable). If not set, all customer PV can be."
     dg_curtailable_from_year::Maybe{Int} = nothing
@@ -78,15 +78,13 @@ config_checks(::Type{MPPDCSettings}) = (
     max_bound_size = InRange(0, nothing; open_min = true),
     max_build = InRange(0, nothing; open_min = true),
     lost_load = OneOf(BALANCE_SLACK_MODES),
-    value_of_lost_load = InRange(0, nothing; open_min = true),
+    # lost load has no limit, so a negative cost would make the lower level unbounded; the
+    # curtailment costs may be negative (a credit for curtailing), since each has a limit
+    value_of_lost_load = InRange(0, nothing),
     curtail_exports = OneOf(BALANCE_SLACK_MODES),
-    export_curtailment_cost = InRange(0, nothing),
     curtail_green_tech = OneOf(BALANCE_SLACK_MODES),
-    green_tech_curtailment_cost = InRange(0, nothing),
     curtail_imports = OneOf(BALANCE_SLACK_MODES),
-    import_curtailment_cost = InRange(0, nothing),
     curtail_dg = OneOf(BALANCE_SLACK_MODES),
-    dg_curtailment_cost = InRange(0, nothing),
 )
 
 function cross_setting_problems(::Type{MPPDCSettings}, s)

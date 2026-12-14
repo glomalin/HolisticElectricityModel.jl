@@ -76,7 +76,7 @@ end
         HEM.add_balance_slack_duals!(dual, [lost_load, curtail], years, model_data, 1.0, miu; name_suffix = "")
         @objective(
             dual, Max,
-            miu[:y1, :z1, :d1, :t1] * D - 6 * eta - HEM.balance_slack_dual_terms(dual, [lost_load, curtail], model_data, :y1),
+            miu[:y1, :z1, :d1, :t1] * D - 6 * eta + HEM.balance_slack_dual_objective(dual, [lost_load, curtail], model_data, :y1),
         )
         optimize!(dual)
         return objective_value(primal), objective_value(dual)
