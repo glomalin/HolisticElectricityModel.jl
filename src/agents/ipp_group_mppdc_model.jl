@@ -96,9 +96,9 @@ green_subscription_capacity(green_developer, model_data, y, j, z, h) =
 # ---- Supply-demand balance slacks ----
 
 """
-A variable that relaxes the supply-demand balance, indexed by (y, z, d, t): lost load, which
-adds supply, or the curtailment of an injection the balance otherwise takes as fixed, which
-removes it. IPP generation needs none: its dispatch can already go to zero.
+A variable that relaxes the supply-demand balance, indexed by (y, z, d, t): lost load or
+undelivered exports, which add supply, or the curtailment of an injection the balance otherwise
+takes as fixed, which removes it. IPP generation needs none: its dispatch can already go to zero.
 
 - `name`: the variable's name. The dual of its limit is `nu_<name>`.
 - `mode`: the solves it's in: `"never"`, `"lower_only"` (the lower-level solves that set the
@@ -142,6 +142,11 @@ function balance_slacks(
         )
     slacks = [
         BalanceSlack(:lost_load, settings.lost_load, 1.0, settings.value_of_lost_load, nothing),
+        # eximport_my is net export: exports are its positive part, imports its negative part
+        BalanceSlack(
+            :curtail_exports, settings.curtail_exports, 1.0, settings.export_curtailment_cost,
+            (y, z, d, t) -> max(0.0, ipp.eximport_my(y, z, d, t)),
+        ),
         BalanceSlack(
             :curtail_green_tech, settings.curtail_green_tech, -1.0, settings.green_tech_curtailment_cost,
             (y, z, d, t) -> sum(
@@ -150,7 +155,6 @@ function balance_slacks(
                 init = 0.0,
             ),
         ),
-        # eximport_my is net export, so imports are its negative part
         BalanceSlack(
             :curtail_imports, settings.curtail_imports, -1.0, settings.import_curtailment_cost,
             (y, z, d, t) -> max(0.0, -ipp.eximport_my(y, z, d, t)),

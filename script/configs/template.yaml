@@ -93,6 +93,8 @@ IPPGroup:
   #   # Lost load and curtailment: "never", "lower_only" (lower-level solves only) or "always"
   #   lost_load: "lower_only"
   #   value_of_lost_load: 10000.0
+  #   curtail_exports: "lower_only"
+  #   export_curtailment_cost: 1000.0
   #   curtail_green_tech: "always"
   #   green_tech_curtailment_cost: 0.0
   #   curtail_imports: "lower_only"

@@ -15,8 +15,8 @@ const IPP_ALGORITHM_MAP = Dict(
 "The solves a lost-load or curtailment setting of `MPPDCSettings` can allow it in (see `BalanceSlack`)."
 const BALANCE_SLACK_MODES = ["never", "lower_only", "always"]
 
-"The balance slacks (see `BalanceSlack`): lost load and the curtailment of each fixed injection."
-const BALANCE_SLACK_NAMES = [:lost_load, :curtail_green_tech, :curtail_imports, :curtail_dg]
+"The balance slacks (see `BalanceSlack`): lost load, undelivered exports, and the curtailment of each fixed injection."
+const BALANCE_SLACK_NAMES = [:lost_load, :curtail_exports, :curtail_green_tech, :curtail_imports, :curtail_dg]
 
 """
 Settings for the MPPDC McCormick-envelope iteration used with `IPPOptions{MPPDCMERTransStorage}`.
@@ -49,6 +49,10 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
     lost_load::String = "lower_only"
     "Value of lost load (\$/MWh): the cost of each MWh of lost load."
     value_of_lost_load::Float64 = 10000.0
+    "When fixed exports (the positive part of net exports) can go undelivered: `never`, `lower_only` or `always` (see `lost_load`)."
+    curtail_exports::String = "lower_only"
+    "Cost (\$/MWh) of each MWh of exports not delivered: below `value_of_lost_load`, so exports go before native load, and above generators' variable costs, so they aren't dropped to save fuel."
+    export_curtailment_cost::Float64 = 1000.0
     "When green-technology subscription output can be curtailed: `never`, `lower_only` or `always` (see `lost_load`)."
     curtail_green_tech::String = "always"
     "Cost (\$/MWh) of curtailing green-technology subscription output."
@@ -75,6 +79,8 @@ config_checks(::Type{MPPDCSettings}) = (
     max_build = InRange(0, nothing; open_min = true),
     lost_load = OneOf(BALANCE_SLACK_MODES),
     value_of_lost_load = InRange(0, nothing; open_min = true),
+    curtail_exports = OneOf(BALANCE_SLACK_MODES),
+    export_curtailment_cost = InRange(0, nothing),
     curtail_green_tech = OneOf(BALANCE_SLACK_MODES),
     green_tech_curtailment_cost = InRange(0, nothing),
     curtail_imports = OneOf(BALANCE_SLACK_MODES),

@@ -69,6 +69,7 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 
 Decided in the #79 review (2026-12-14): its own PR, stacked on 2c, before the Years PR. The supply-demand balance gets slack variables, each indexed by (y, z, d, t). IPP generation needs none, because its dispatch can already go to zero.
 - **Lost load** adds supply, at `value_of_lost_load` (default \$10,000/MWh).
+- **Undelivered exports** add supply too, up to the positive part of `eximport_my`, at `export_curtailment_cost` (default \$1,000/MWh): below VOLL, so exports go before native load, and above generators' variable costs, so they aren't dropped to save fuel. There's no export price in the data, so the default is a convention.
 - **Curtailment** removes supply, each source at its own cost (default 0) and up to what that source injects:
   - green-tech subscription output;
   - imports, the negative part of `eximport_my`;
@@ -79,7 +80,7 @@ Each slack has a mode in `MPPDCSettings`:
 - `lower_only`: in the lower-level solves that set the McCormick bounds (and the hand-written lower dual), but not the upper level, so the IPP's decision does without it;
 - `always`.
 
-Defaults: green-tech curtailment `always`; lost load, import and DG curtailment `lower_only`. The model is coarse, so the final solve should serve all load.
+Defaults: green-tech curtailment `always`; lost load, undelivered exports, and import and DG curtailment `lower_only`. The model is coarse, so the final solve should serve all load.
 
 The slacks are a table (`BalanceSlack`), like the McCormick terms. In the upper level they add:
 - the lower level's primal rows (in the shared dispatch builder);
