@@ -16,8 +16,8 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Run configuration defined once in `src`, with Configurations.jl | #69 | merged; integration test passed |
 | 1. Fix the failure path, add diagnostics and MPPDC settings | #68 | merged |
 | Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
-| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75 | 2a in review, integration check identical (job 20294776); 2b in progress on `eh/62-refactor-b` |
-| Build every lower-level solve for the current window's years | not started | after 2b; changes results (see "Years" below) |
+| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75, 2b: #78 | 2a merged (integration check identical, job 20294776); 2b ready to merge (integration check: same path, slightly different solutions, accepted; job 20298253); 2c next |
+| Build every lower-level solve for the current window's years | not started | after 2c; changes results (see "Years" below) |
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
@@ -50,6 +50,9 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
   - Named `@expression`s for cumulative capacity, instead of the same sum written out about 90 times.
   - One builder for the dispatch constraints the lower and upper levels share (`add_dispatch_constraints!`), in the lower level's form (`limit - use >= 0`, every row indexed over `p`), with capacities passed in as functions. The lower model's LP file is byte-identical; the upper's rows are the same after normalizing sense and names (`env/compare_lp.py` in the LP check), but its p_star rows now carry a `p` index and the `*_other_*` names are gone (#78 decision).
   - Split `ipp_cap_upper` into named parts.
+  - From review: `lower_capacity_*` and `planned_capacity_*` name each level's capacity count, `green_subscription_capacity` the green-tech term, and `other_ipps` the sums over other IPPs; the lower level's variables lost their `_bounds` suffix; the unused `UCAP_p_star` variable is gone.
+  - Integration check (job 20298253): VIU identical. WM takes the same path (same solves, bound loosening and acceptance each year) but Gurobi lands on slightly different solutions of the rewritten upper level: capacity within 0.026 MW, equilibrium values within 0.006%, dispatch redistributed among equivalent options, payments and allocations within 0.8%. Accepted.
+- **2c:**
   - The loop chooses the years each model is built for and passes them in; the builders stop choosing between `current_year` and `previous_year` themselves, and the loop states the lower level's year shift instead of reading it off a variable's axes. No change in which years are used (see "Years").
   - Lower-level primal and dual objectives as functions in the model file, used by `ipp_calc_duality_gap` and the strong-duality constraint, instead of being written out in the solve file.
   - Order each file top-down: the solve file starts with `solve_agent_problem_ipp_cap`, then its helpers in call order; the model file goes McCormick table, lower level, lower dual, upper level.
