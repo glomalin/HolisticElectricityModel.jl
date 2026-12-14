@@ -1,6 +1,9 @@
 # Model builders for the IPP capacity expansion MPPDC (algorithm MPPDCMERTransStorage):
 # the lower-level dispatch problem, its dual, and the upper-level problem with McCormick
 # envelopes. The iteration that solves them is in ipp_group_mppdc_solve.jl.
+# Each model's builder comes first in its section, followed by its helpers in the order it calls them.
+
+# ---- McCormick terms ----
 
 """
 A bilinear term in the upper-level problem: the product of the dual of a lower-level
@@ -59,100 +62,16 @@ struct DualWindow
     U::ParamArray
 end
 
-"""
-Add the variable that replaces `term`'s product to the upper-level `model`, indexed by
-(y, tech, z, d, t).
-"""
-function add_mccormick_product_variable!(model, term::McCormickTerm, ipp, model_data)
-    name = product_variable_name(term)
-    model[name] = @variable(
-        model,
-        [model_data.index_y, getfield(ipp, term.index), model_data.index_z, model_data.index_d, model_data.index_t],
-        base_name = string(name),
-    )
-    return model[name]
-end
+# ---- Helpers shared by the models ----
 
 """
-Add the McCormick envelope of `term` to the upper-level `model`: four constraints that bound
-the product variable using the dual's `window` and the capacity's bounds `X_L` and `X_U`.
+The model's named variables, expressions and constraints as a NamedTuple, so a function can
+unpack the ones it uses by name: `(; x_R, eta) = registered(WMDER_IPP)`. JuMP registers every
+named `@variable`, `@expression` and `@constraint` in the model's object dictionary (the
+`model[:x_R]` lookup); this turns that dictionary into a NamedTuple, and `(; a, b) = nt` is
+Julia's destructuring by field name.
 """
-function add_mccormick_envelope!(
-    model, term::McCormickTerm, window::DualWindow, X_L, X_U,
-    ipp, p_star, model_data, constraint_scaling,
-)
-    mce = model[product_variable_name(term)]
-    dual_var = model[term.name]
-    x = model[Symbol(term.capacity, "_mce")]
-    L = window.L
-    U = window.U
-    index_y = model_data.index_y
-    index_s = getfield(ipp, term.index)
-    index_z = model_data.index_z
-    index_d = model_data.index_d
-    index_t = model_data.index_t
-
-    name = envelope_constraint_name(term, "LL")
-    model[name] = @constraint(
-        model,
-        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
-        mce[y, s, z, d, t] / constraint_scaling >= (X_L(y, s, z) * dual_var[y, p_star, s, z, d, t] +
-        L(y, s, z, d, t) * x[y, s, z] - L(y, s, z, d, t) * X_L(y, s, z)) / constraint_scaling,
-        base_name = string(name),
-    )
-    name = envelope_constraint_name(term, "UU")
-    model[name] = @constraint(
-        model,
-        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
-        mce[y, s, z, d, t] / constraint_scaling >= (- U(y, s, z, d, t) * X_U(y, s, z) +
-        U(y, s, z, d, t) * x[y, s, z] + dual_var[y, p_star, s, z, d, t] * X_U(y, s, z)) / constraint_scaling,
-        base_name = string(name),
-    )
-    name = envelope_constraint_name(term, "LU")
-    model[name] = @constraint(
-        model,
-        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
-        mce[y, s, z, d, t] / constraint_scaling <= (X_U(y, s, z) * dual_var[y, p_star, s, z, d, t] -
-        L(y, s, z, d, t) * X_U(y, s, z) + L(y, s, z, d, t) * x[y, s, z]) / constraint_scaling,
-        base_name = string(name),
-    )
-    name = envelope_constraint_name(term, "UL")
-    model[name] = @constraint(
-        model,
-        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
-        mce[y, s, z, d, t] / constraint_scaling <= (U(y, s, z, d, t) * x[y, s, z] -
-        U(y, s, z, d, t) * X_L(y, s, z) + X_L(y, s, z) * dual_var[y, p_star, s, z, d, t]) / constraint_scaling,
-        base_name = string(name),
-    )
-    return
-end
-
-##################### add transmission and storage #####################
-
-"""
-The years a lower-level model is built for, as a named tuple:
-
-- `index_y`: the `window_length` years starting at `ipp.current_year`. In a window's first
-  lower-level solve that is still the previous window's year, so the solve is the previous
-  year's problem.
-- `cust_year`, `dera_year`: the customers' and DER aggregator's years whose data the model
-  uses: their previous years if `index_y` isn't the current window, else their current years.
-- `year_shift`: how many years `index_y` is from the current window. The lower level's duals
-  are shifted by it to the current years (see `lower_level_duals`).
-"""
-function lower_level_years(ipp, model_data, window_length, customers, der_aggregator)
-    current_year, _ = get_current_year(ipp, model_data)
-    index_y = [Symbol(Int(yr)) for yr in current_year:(current_year + window_length - 1)]
-    if index_y != model_data.index_y.elements
-        cust_year = customers.previous_year
-        dera_year = der_aggregator.previous_year
-    else
-        cust_year = customers.current_year
-        dera_year = der_aggregator.current_year
-    end
-    year_shift = current_year - model_data.year(first(model_data.index_y))
-    return (; index_y, cust_year, dera_year, year_shift)
-end
+registered(model) = (; object_dictionary(model)...)
 
 "Sum of `param(year, idx...)` over the years of the current window up to and including `y`."
 sum_over_window(param, model_data, y, idx...) =
@@ -183,27 +102,32 @@ planned_capacity_stor_C(ipp, model_data, y, p, s, z) =
 green_subscription_capacity(green_developer, model_data, y, j, z, h) =
     sum_since_run_start(green_developer.green_tech_buildout_my, model_data, y, j, z, h)
 
-# IPP p's capacity in year y as the lower level counts it: existing capacity less every planned
-# retirement since the run's first year, and every planned build since then. This differs from
-# planned_capacity_* (see the "Years" note in docs/plans/issue-62.md).
-lower_capacity_E(ipp, model_data, y, p, k, z) =
-    ipp.x_E_my(p, z, k) - sum_since_run_start(ipp.x_R_my, model_data, y, p, k, z)
-lower_capacity_C(ipp, model_data, y, p, k, z) = sum_since_run_start(ipp.x_C_my, model_data, y, p, k, z)
-lower_capacity_stor_E(ipp, model_data, y, p, s, z) =
-    ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
-lower_capacity_stor_C(ipp, model_data, y, p, s, z) = sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
+# ---- Lower level ----
 
 """
-The lower level's limits on dispatch, as `add_dispatch_constraints!` takes them: available
-generation (capacity times availability, at least 0 to absorb rounding) and storage power
-capacity. Also used for the same terms of the hand-written lower-level dual.
+The years a lower-level model is built for, as a named tuple:
+
+- `index_y`: the `window_length` years starting at `ipp.current_year`. In a window's first
+  lower-level solve that is still the previous window's year, so the solve is the previous
+  year's problem.
+- `cust_year`, `dera_year`: the customers' and DER aggregator's years whose data the model
+  uses: their previous years if `index_y` isn't the current window, else their current years.
+- `year_shift`: how many years `index_y` is from the current window. The lower level's duals
+  are shifted by it to the current years (see `lower_level_duals`).
 """
-lower_level_capacity(ipp, model_data) = (
-    gen_E = (y, p, k, z, d, t) -> max(0.0, ipp.rho_E_my(p, k, z, d, t) * (lower_capacity_E(ipp, model_data, y, p, k, z))),
-    gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) * (lower_capacity_C(ipp, model_data, y, p, k, z)),
-    stor_E = (y, p, s, z) -> lower_capacity_stor_E(ipp, model_data, y, p, s, z),
-    stor_C = (y, p, s, z) -> lower_capacity_stor_C(ipp, model_data, y, p, s, z),
-)
+function lower_level_years(ipp, model_data, window_length, customers, der_aggregator)
+    current_year, _ = get_current_year(ipp, model_data)
+    index_y = [Symbol(Int(yr)) for yr in current_year:(current_year + window_length - 1)]
+    if index_y != model_data.index_y.elements
+        cust_year = customers.previous_year
+        dera_year = der_aggregator.previous_year
+    else
+        cust_year = customers.current_year
+        dera_year = der_aggregator.current_year
+    end
+    year_shift = current_year - model_data.year(first(model_data.index_y))
+    return (; index_y, cust_year, dera_year, year_shift)
+end
 
 """
 Lower level optimization results are used to set variable bounds for McCormick-envelope Relaxation
@@ -270,6 +194,49 @@ function ipp_cap_lower(
 
     return MPPDCMER_lower
 end
+
+"""
+The lower level's primal objective in year `y`: the cost of every IPP's dispatch `y_E` and `y_C`,
+net of production tax credits. The lower level minimizes it; the upper level's strong-duality
+constraint and `ipp_calc_duality_gap` use it with the upper level's copies of `y_E` and `y_C`.
+"""
+function lower_primal_objective(model, ipp, model_data, delta_t, y_E, y_C, y)
+    return @expression(
+        model,
+        sum(
+            model_data.omega(d) * delta_t *
+            ((ipp.v_E_my(y, p, k, z, d, t) - ipp.PTC_existing(k)) * y_E[y, p, k, z, d, t]) for
+            d in model_data.index_d, t in model_data.index_t, z in model_data.index_z, k in ipp.index_k_existing, p in ipp.index_p
+        ) + 
+        sum(
+            model_data.omega(d) * delta_t *
+            ((ipp.v_C_my(y, p, k, z, d, t) - ipp.PTC_new_my(y, k)) * y_C[y, p, k, z, d, t]) for
+            d in model_data.index_d, t in model_data.index_t, z in model_data.index_z, k in ipp.index_k_new, p in ipp.index_p
+        )
+    )
+end
+
+# IPP p's capacity in year y as the lower level counts it: existing capacity less every planned
+# retirement since the run's first year, and every planned build since then. This differs from
+# planned_capacity_* (see the "Years" note in docs/plans/issue-62.md).
+lower_capacity_E(ipp, model_data, y, p, k, z) =
+    ipp.x_E_my(p, z, k) - sum_since_run_start(ipp.x_R_my, model_data, y, p, k, z)
+lower_capacity_C(ipp, model_data, y, p, k, z) = sum_since_run_start(ipp.x_C_my, model_data, y, p, k, z)
+lower_capacity_stor_E(ipp, model_data, y, p, s, z) =
+    ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
+lower_capacity_stor_C(ipp, model_data, y, p, s, z) = sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
+
+"""
+The lower level's limits on dispatch, as `add_dispatch_constraints!` takes them: available
+generation (capacity times availability, at least 0 to absorb rounding) and storage power
+capacity. Also used for the same terms of the hand-written lower-level dual.
+"""
+lower_level_capacity(ipp, model_data) = (
+    gen_E = (y, p, k, z, d, t) -> max(0.0, ipp.rho_E_my(p, k, z, d, t) * (lower_capacity_E(ipp, model_data, y, p, k, z))),
+    gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) * (lower_capacity_C(ipp, model_data, y, p, k, z)),
+    stor_E = (y, p, s, z) -> lower_capacity_stor_E(ipp, model_data, y, p, s, z),
+    stor_C = (y, p, s, z) -> lower_capacity_stor_C(ipp, model_data, y, p, s, z),
+)
 
 """
 Add the IPPs' dispatch constraints for `years` to `model`: supply-demand balance, generation and
@@ -458,6 +425,8 @@ function add_dispatch_constraints!(
     end
     return
 end
+
+# ---- Lower-level dual ----
 
 """
 The dual of the lower-level problem, written out by hand. It is not part of the MPPDC iteration:
@@ -815,31 +784,7 @@ function ipp_cap_lower_dual(
     return MPPDCMER_lower_dual
 end
 
-
-"""
-Tolerance for [`remaining_existing_capacity`](@ref): a remainder this close to zero is treated as
-rounding error and set to zero.
-"""
-const REMAINING_CAPACITY_TOL = 1e-6
-
-"""
-Return existing capacity `existing` minus cumulative retirements `retired_before_window` for IPP
-`p`, technology `k` and zone `z`: the capacity that can still be retired in the look-ahead window.
-
-Values in `[-REMAINING_CAPACITY_TOL, 0)` are rounding error and return zero. A more negative value
-means more capacity was retired than existed. The upper-level problem is then infeasible
-(`Eq_sigma`/`Eq_sigma_stor`), so this raises an error naming the entry.
-"""
-function remaining_existing_capacity(existing, retired_before_window, p, k, z)
-    remaining = existing - retired_before_window
-    if remaining < -REMAINING_CAPACITY_TOL
-        error(
-            "Cumulative retirements exceed existing capacity for IPP $(p), technology $(k), " *
-            "zone $(z): existing $(existing), retired before this window $(retired_before_window).",
-        )
-    end
-    return max(remaining, 0.0)
-end
+# ---- Upper level ----
 
 """
 The upper-level (MPPDC) WMDER_IPP for IPP `p_star`: its capacity decisions, the lower level's primal
@@ -883,15 +828,6 @@ function ipp_cap_upper(
 
     return WMDER_IPP
 end
-
-"""
-The model's named variables, expressions and constraints as a NamedTuple, so a function can
-unpack the ones it uses by name: `(; x_R, eta) = registered(WMDER_IPP)`. JuMP registers every
-named `@variable`, `@expression` and `@constraint` in the model's object dictionary (the
-`model[:x_R]` lookup); this turns that dictionary into a NamedTuple, and `(; a, b) = nt` is
-Julia's destructuring by field name.
-"""
-registered(model) = (; object_dictionary(model)...)
 
 """
 Bounds on p_star's cumulative retirements and builds within the window (`x_R_mce`, `x_C_mce`,
@@ -958,6 +894,31 @@ function cumulative_capacity_bounds(ipp, p_star, model_data, max_build)
         :x_stor_R => (X_stor_R_mce_L, X_stor_R_mce_U),
         :x_stor_C => (X_stor_C_mce_L, X_stor_C_mce_U),
     )
+end
+
+"""
+Tolerance for [`remaining_existing_capacity`](@ref): a remainder this close to zero is treated as
+rounding error and set to zero.
+"""
+const REMAINING_CAPACITY_TOL = 1e-6
+
+"""
+Return existing capacity `existing` minus cumulative retirements `retired_before_window` for IPP
+`p`, technology `k` and zone `z`: the capacity that can still be retired in the look-ahead window.
+
+Values in `[-REMAINING_CAPACITY_TOL, 0)` are rounding error and return zero. A more negative value
+means more capacity was retired than existed. The upper-level problem is then infeasible
+(`Eq_sigma`/`Eq_sigma_stor`), so this raises an error naming the entry.
+"""
+function remaining_existing_capacity(existing, retired_before_window, p, k, z)
+    remaining = existing - retired_before_window
+    if remaining < -REMAINING_CAPACITY_TOL
+        error(
+            "Cumulative retirements exceed existing capacity for IPP $(p), technology $(k), " *
+            "zone $(z): existing $(existing), retired before this window $(retired_before_window).",
+        )
+    end
+    return max(remaining, 0.0)
 end
 
 """
@@ -1175,6 +1136,20 @@ function add_upper_variables!(WMDER_IPP, ipp, p_star, model_data, capacity_bound
 end
 
 """
+Add the variable that replaces `term`'s product to the upper-level `model`, indexed by
+(y, tech, z, d, t).
+"""
+function add_mccormick_product_variable!(model, term::McCormickTerm, ipp, model_data)
+    name = product_variable_name(term)
+    model[name] = @variable(
+        model,
+        [model_data.index_y, getfield(ipp, term.index), model_data.index_z, model_data.index_d, model_data.index_t],
+        base_name = string(name),
+    )
+    return model[name]
+end
+
+"""
 Set the IPP parameters the upper level reads: present-value factors for O&M (`pvf_onm`), net
 load and its peak (`Net_Load_my`, `Max_Net_Load_my`, `Max_Net_Load_my_dict`), the planning
 reserve requirement, and the capacity-market demand curve (`Capacity_slope_my`,
@@ -1238,56 +1213,6 @@ function set_upper_parameters!(ipp, model_data, regulator, customers, der_aggreg
 
     #####################################################################
     return
-end
-
-"p_star's unforced capacity (UCAP) in year `y`: its capacities weighted by their capacity credits."
-function ucap_p_star(WMDER_IPP, ipp, model_data, y)
-    (; capacity_E, capacity_C, capacity_stor_E, capacity_stor_C) = registered(WMDER_IPP)
-    return sum(
-        ipp.capacity_credit_E_my(y, z, k) * capacity_E[y, k, z] for k in ipp.index_k_existing, z in model_data.index_z
-    ) + sum(
-        ipp.capacity_credit_C_my(y, z, k) * capacity_C[y, k, z] for k in ipp.index_k_new, z in model_data.index_z
-    ) + sum(
-        ipp.capacity_credit_stor_E_my(y, z, s) * capacity_stor_E[y, s, z] for s in ipp.index_stor_existing, z in model_data.index_z
-    ) + sum(
-        ipp.capacity_credit_stor_C_my(y, z, s) * capacity_stor_C[y, s, z] for s in ipp.index_stor_new, z in model_data.index_z
-    )
-end
-
-"""
-Total unforced capacity in year `y` offered to the capacity market: p_star's (`ucap_p_star`),
-other IPPs' from their plans, and green-technology subscriptions, less exogenous exports at peak.
-"""
-function ucap_total(model, ipp, p_star, model_data, green_developer, y)
-    return ucap_p_star(model, ipp, model_data, y) +
-        sum(
-            ipp.capacity_credit_E_my(y, z, k) * planned_capacity_E(ipp, model_data, y, p, k, z)
-            for k in ipp.index_k_existing, p in other_ipps(ipp, p_star), z in model_data.index_z;
-            init = 0.0,
-        ) +
-        sum(
-            ipp.capacity_credit_C_my(y, z, k) * planned_capacity_C(ipp, model_data, y, p, k, z)
-            for k in ipp.index_k_new, p in other_ipps(ipp, p_star), z in model_data.index_z;
-            init = 0.0,
-        ) +
-        sum(
-            ipp.capacity_credit_stor_E_my(y, z, s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z)
-            for s in ipp.index_stor_existing, p in other_ipps(ipp, p_star), z in model_data.index_z;
-            init = 0.0,
-        ) +
-        sum(
-            ipp.capacity_credit_stor_C_my(y, z, s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z)
-            for s in ipp.index_stor_new, p in other_ipps(ipp, p_star), z in model_data.index_z;
-            init = 0.0,
-        ) +
-        # green technology subscription
-        sum(
-            ipp.capacity_credit_C_my(y, z, j) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
-            for j in green_developer.index_j, (z, h) in model_data.index_z_h_map
-        ) -
-        # put exogenous export on the supply-side
-        # don't have endogenous export/import because the capacity market clearing here assumes the entire region
-        sum(ipp.eximport_my(y, z, ipp.Max_Net_Load_my_dict[y, z][1], ipp.Max_Net_Load_my_dict[y, z][2]) for z in model_data.index_z)
 end
 
 """
@@ -1472,6 +1397,56 @@ function upper_objective(WMDER_IPP, ipp, p_star, model_data, delta_t, customers,
             for y in model_data.index_y
         )
     end
+end
+
+"p_star's unforced capacity (UCAP) in year `y`: its capacities weighted by their capacity credits."
+function ucap_p_star(WMDER_IPP, ipp, model_data, y)
+    (; capacity_E, capacity_C, capacity_stor_E, capacity_stor_C) = registered(WMDER_IPP)
+    return sum(
+        ipp.capacity_credit_E_my(y, z, k) * capacity_E[y, k, z] for k in ipp.index_k_existing, z in model_data.index_z
+    ) + sum(
+        ipp.capacity_credit_C_my(y, z, k) * capacity_C[y, k, z] for k in ipp.index_k_new, z in model_data.index_z
+    ) + sum(
+        ipp.capacity_credit_stor_E_my(y, z, s) * capacity_stor_E[y, s, z] for s in ipp.index_stor_existing, z in model_data.index_z
+    ) + sum(
+        ipp.capacity_credit_stor_C_my(y, z, s) * capacity_stor_C[y, s, z] for s in ipp.index_stor_new, z in model_data.index_z
+    )
+end
+
+"""
+Total unforced capacity in year `y` offered to the capacity market: p_star's (`ucap_p_star`),
+other IPPs' from their plans, and green-technology subscriptions, less exogenous exports at peak.
+"""
+function ucap_total(model, ipp, p_star, model_data, green_developer, y)
+    return ucap_p_star(model, ipp, model_data, y) +
+        sum(
+            ipp.capacity_credit_E_my(y, z, k) * planned_capacity_E(ipp, model_data, y, p, k, z)
+            for k in ipp.index_k_existing, p in other_ipps(ipp, p_star), z in model_data.index_z;
+            init = 0.0,
+        ) +
+        sum(
+            ipp.capacity_credit_C_my(y, z, k) * planned_capacity_C(ipp, model_data, y, p, k, z)
+            for k in ipp.index_k_new, p in other_ipps(ipp, p_star), z in model_data.index_z;
+            init = 0.0,
+        ) +
+        sum(
+            ipp.capacity_credit_stor_E_my(y, z, s) * planned_capacity_stor_E(ipp, model_data, y, p, s, z)
+            for s in ipp.index_stor_existing, p in other_ipps(ipp, p_star), z in model_data.index_z;
+            init = 0.0,
+        ) +
+        sum(
+            ipp.capacity_credit_stor_C_my(y, z, s) * planned_capacity_stor_C(ipp, model_data, y, p, s, z)
+            for s in ipp.index_stor_new, p in other_ipps(ipp, p_star), z in model_data.index_z;
+            init = 0.0,
+        ) +
+        # green technology subscription
+        sum(
+            ipp.capacity_credit_C_my(y, z, j) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
+            for j in green_developer.index_j, (z, h) in model_data.index_z_h_map
+        ) -
+        # put exogenous export on the supply-side
+        # don't have endogenous export/import because the capacity market clearing here assumes the entire region
+        sum(ipp.eximport_my(y, z, ipp.Max_Net_Load_my_dict[y, z][1], ipp.Max_Net_Load_my_dict[y, z][2]) for z in model_data.index_z)
 end
 
 "p_star can't retire more existing capacity than it has (`Eq_sigma`, `Eq_sigma_stor`)."
@@ -1666,24 +1641,25 @@ function add_upper_primal_feasibility!(
 end
 
 """
-The lower level's primal objective in year `y`: the cost of every IPP's dispatch `y_E` and `y_C`,
-net of production tax credits. The lower level minimizes it; the upper level's strong-duality
-constraint and `ipp_calc_duality_gap` use it with the upper level's copies of `y_E` and `y_C`.
+Strong duality: the lower level's primal objective equals its dual objective, with the bilinear
+dual × p_star capacity terms replaced by the McCormick product variables (`mce_*`).
 """
-function lower_primal_objective(model, ipp, model_data, delta_t, y_E, y_C, y)
-    return @expression(
-        model,
-        sum(
-            model_data.omega(d) * delta_t *
-            ((ipp.v_E_my(y, p, k, z, d, t) - ipp.PTC_existing(k)) * y_E[y, p, k, z, d, t]) for
-            d in model_data.index_d, t in model_data.index_t, z in model_data.index_z, k in ipp.index_k_existing, p in ipp.index_p
-        ) + 
-        sum(
-            model_data.omega(d) * delta_t *
-            ((ipp.v_C_my(y, p, k, z, d, t) - ipp.PTC_new_my(y, k)) * y_C[y, p, k, z, d, t]) for
-            d in model_data.index_d, t in model_data.index_t, z in model_data.index_z, k in ipp.index_k_new, p in ipp.index_p
+function add_strong_duality!(
+    WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year,
+)
+    (; y_E, y_C) = registered(WMDER_IPP)
+    products = relaxed_products(WMDER_IPP)
+    # Only one IPP is supported (#77); see git history for the earlier multi-IPP draft.
+    @constraint(
+        WMDER_IPP,
+        Eq_strong_duality[y in model_data.index_y],
+        lower_primal_objective(WMDER_IPP, ipp, model_data, delta_t, y_E, y_C, y) ==
+        lower_dual_objective(
+            WMDER_IPP, ipp, p_star, model_data, customers, der_aggregator, green_developer,
+            cust_year, dera_year, products, y,
         )
     )
+    return
 end
 
 """
@@ -1895,28 +1871,6 @@ function exact_products(model, p_star)
     return (name, y, i, z, d, t) -> duals[name][y, p_star, i, z, d, t] * capacities[name][y, i, z]
 end
 
-"""
-Strong duality: the lower level's primal objective equals its dual objective, with the bilinear
-dual × p_star capacity terms replaced by the McCormick product variables (`mce_*`).
-"""
-function add_strong_duality!(
-    WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year,
-)
-    (; y_E, y_C) = registered(WMDER_IPP)
-    products = relaxed_products(WMDER_IPP)
-    # Only one IPP is supported (#77); see git history for the earlier multi-IPP draft.
-    @constraint(
-        WMDER_IPP,
-        Eq_strong_duality[y in model_data.index_y],
-        lower_primal_objective(WMDER_IPP, ipp, model_data, delta_t, y_E, y_C, y) ==
-        lower_dual_objective(
-            WMDER_IPP, ipp, p_star, model_data, customers, der_aggregator, green_developer,
-            cust_year, dera_year, products, y,
-        )
-    )
-    return
-end
-
 "Link the cumulative `*_mce` variables to p_star's retirements and builds within the window."
 function add_capacity_linking!(WMDER_IPP, ipp, model_data)
     (;
@@ -1961,6 +1915,60 @@ function add_capacity_linking!(WMDER_IPP, ipp, model_data)
             z in model_data.index_z
         ],
         x_stor_C_mce[y, k, z] == x_stor_C_in_window[y, k, z]
+    )
+    return
+end
+
+"""
+Add the McCormick envelope of `term` to the upper-level `model`: four constraints that bound
+the product variable using the dual's `window` and the capacity's bounds `X_L` and `X_U`.
+"""
+function add_mccormick_envelope!(
+    model, term::McCormickTerm, window::DualWindow, X_L, X_U,
+    ipp, p_star, model_data, constraint_scaling,
+)
+    mce = model[product_variable_name(term)]
+    dual_var = model[term.name]
+    x = model[Symbol(term.capacity, "_mce")]
+    L = window.L
+    U = window.U
+    index_y = model_data.index_y
+    index_s = getfield(ipp, term.index)
+    index_z = model_data.index_z
+    index_d = model_data.index_d
+    index_t = model_data.index_t
+
+    name = envelope_constraint_name(term, "LL")
+    model[name] = @constraint(
+        model,
+        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
+        mce[y, s, z, d, t] / constraint_scaling >= (X_L(y, s, z) * dual_var[y, p_star, s, z, d, t] +
+        L(y, s, z, d, t) * x[y, s, z] - L(y, s, z, d, t) * X_L(y, s, z)) / constraint_scaling,
+        base_name = string(name),
+    )
+    name = envelope_constraint_name(term, "UU")
+    model[name] = @constraint(
+        model,
+        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
+        mce[y, s, z, d, t] / constraint_scaling >= (- U(y, s, z, d, t) * X_U(y, s, z) +
+        U(y, s, z, d, t) * x[y, s, z] + dual_var[y, p_star, s, z, d, t] * X_U(y, s, z)) / constraint_scaling,
+        base_name = string(name),
+    )
+    name = envelope_constraint_name(term, "LU")
+    model[name] = @constraint(
+        model,
+        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
+        mce[y, s, z, d, t] / constraint_scaling <= (X_U(y, s, z) * dual_var[y, p_star, s, z, d, t] -
+        L(y, s, z, d, t) * X_U(y, s, z) + L(y, s, z, d, t) * x[y, s, z]) / constraint_scaling,
+        base_name = string(name),
+    )
+    name = envelope_constraint_name(term, "UL")
+    model[name] = @constraint(
+        model,
+        [y in index_y, s in index_s, z in index_z, d in index_d, t in index_t],
+        mce[y, s, z, d, t] / constraint_scaling <= (U(y, s, z, d, t) * x[y, s, z] -
+        U(y, s, z, d, t) * X_L(y, s, z) + X_L(y, s, z) * dual_var[y, p_star, s, z, d, t]) / constraint_scaling,
+        base_name = string(name),
     )
     return
 end
@@ -2048,4 +2056,3 @@ function add_rps_constraint!(WMDER_IPP, ipp, model_data, delta_t, constraint_sca
     )
     return
 end
-
