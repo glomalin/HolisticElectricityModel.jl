@@ -66,6 +66,7 @@ function solve_agent_problem_ipp_cap(
                 jump_model, ipp, ipp_opts, model_data, delta_t, lower_years,
                 customers, der_aggregator, green_developer,
             )
+            log_balance_slack_use(MPPDCMER_lower, model_data, delta_t, "Lower level")
             if termination_status(MPPDCMER_lower) != OPTIMAL
                 @warn "Lower-level problem for $(p_star) in $(iteration_year) terminated as " *
                       "$(termination_status(MPPDCMER_lower)) with both solver settings " *
@@ -117,6 +118,7 @@ function solve_agent_problem_ipp_cap(
             continue
         end
         upper_level_ever_solved = true
+        log_balance_slack_use(WMDER_IPP, model_data, delta_t, "Upper level")
 
         lower_level_duality_gap = ipp_calc_duality_gap(
             WMDER_IPP, ipp, p_star, model_data, delta_t,
@@ -220,6 +222,23 @@ function optimize_mppdc_model!(model, description, timer_label)
         optimize!(model)
     end
     return model
+end
+
+"""
+Log the lost load and curtailment (MWh, weighted by representative day) in a solved `model`,
+for each balance slack used (see `BalanceSlack`).
+"""
+function log_balance_slack_use(model, model_data, delta_t, description)
+    has_values(model) || return
+    for s in get(model.ext, :balance_slacks, BalanceSlack[])
+        x = model[s.name]
+        total = sum(
+            model_data.omega(d) * delta_t * value(x[y, z, d, t])
+            for y in axes(x)[1], z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+        )
+        total > 1e-6 && @info "$(description) $(s.name): $(round(total; sigdigits = 4)) MWh"
+    end
+    return
 end
 
 """
@@ -459,13 +478,14 @@ function ipp_calc_duality_gap(
     end
     (; y_E, y_C) = registered(WMDER_IPP)
     products = exact_products(WMDER_IPP, p_star)
+    slacks = WMDER_IPP.ext[:balance_slacks]
     # Only one IPP is supported (#77); see git history for the earlier multi-IPP draft.
     for y in model_data.index_y
-        lower_level_primal_obj[1, y] = value(lower_primal_objective(WMDER_IPP, ipp, model_data, delta_t, y_E, y_C, y))
+        lower_level_primal_obj[1, y] = value(lower_primal_objective(WMDER_IPP, ipp, model_data, delta_t, y_E, y_C, slacks, y))
         lower_level_dual_obj[1, y] = value(
             lower_dual_objective(
                 WMDER_IPP, ipp, p_star, model_data, customers, der_aggregator, green_developer,
-                cust_year, dera_year, products, y,
+                cust_year, dera_year, products, slacks, y,
             ),
         )
     end

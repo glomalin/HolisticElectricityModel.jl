@@ -1,6 +1,7 @@
-# Tests of the MPPDC iteration helpers in src/agents/ipp_group.jl: the settings checks, the
-# remaining-capacity check, IIS reports, and the end-of-year result check. IISes are computed
-# with HiGHS; other models use MOI's MockOptimizer to set a termination status without solving.
+# Tests of the MPPDC helpers: the settings checks, the balance slacks (lost load and
+# curtailment), the remaining-capacity check, IIS reports, and the end-of-year result check.
+# Models are solved with HiGHS, or use MOI's MockOptimizer to set a termination status without
+# solving.
 
 using Test
 using JuMP
@@ -40,6 +41,49 @@ end
     @test_throws r"acceptable_duality_gap \(0.2\) is less than preferred_duality_gap \(0.3\)" ipp_options(
         preferred_duality_gap = 0.3,
     )
+    @test_throws r"curtail_dg: \"sometimes\" is not one of never, lower_only, always" ipp_options(curtail_dg = "sometimes")
+end
+
+@testset "balance slacks: in_level" begin
+    slack(mode) = HEM.BalanceSlack(:lost_load, mode, 1.0, 1.0, nothing)
+    @test [HEM.in_level(slack(m), :lower) for m in HEM.BALANCE_SLACK_MODES] == [false, true, true]
+    @test [HEM.in_level(slack(m), :upper) for m in HEM.BALANCE_SLACK_MODES] == [false, false, true]
+end
+
+@testset "balance slacks: primal and dual objectives agree" begin
+    # One zone and hour: generation g (cost 1, at most 6) and the slacks meet net demand D. The
+    # dual is written by hand for g and with the slack helpers for the slacks, so equal optimal
+    # objectives check the helpers' dual algebra.
+    model_data = (index_z = [:z1], index_d = [:d1], index_t = [:t1], omega = d -> 1.0)
+    years = [:y1]
+    lost_load = HEM.BalanceSlack(:lost_load, "always", 1.0, 100.0, nothing)
+    curtail = HEM.BalanceSlack(:curtail_imports, "always", -1.0, 2.0, (y, z, d, t) -> 8.0)
+    function objectives(D)
+        primal = Model(HiGHS.Optimizer)
+        set_silent(primal)
+        @variable(primal, g >= 0)
+        supply = HEM.add_balance_slacks!(primal, [lost_load, curtail], years, model_data; name_suffix = "")
+        @constraint(primal, g + supply(:y1, :z1, :d1, :t1) == D)
+        @constraint(primal, 6 - g >= 0)
+        @objective(primal, Min, g + HEM.balance_slack_cost(primal, [lost_load, curtail], model_data, 1.0, :y1))
+        optimize!(primal)
+
+        dual = Model(HiGHS.Optimizer)
+        set_silent(dual)
+        @variable(dual, miu[years, model_data.index_z, model_data.index_d, model_data.index_t])
+        @variable(dual, eta >= 0)
+        @constraint(dual, 1 - miu[:y1, :z1, :d1, :t1] + eta >= 0)
+        HEM.add_balance_slack_duals!(dual, [lost_load, curtail], years, model_data, 1.0, miu; name_suffix = "")
+        @objective(
+            dual, Max,
+            miu[:y1, :z1, :d1, :t1] * D - 6 * eta - HEM.balance_slack_dual_terms(dual, [lost_load, curtail], model_data, :y1),
+        )
+        optimize!(dual)
+        return objective_value(primal), objective_value(dual)
+    end
+    @test all(isapprox.(objectives(10.0), 6 + 4 * 100))  # shortfall: 4 of lost load
+    @test all(isapprox.(objectives(-5.0), 5 * 2))        # surplus: 5 of curtailment
+    @test all(isapprox.(objectives(3.0), 3))             # neither
 end
 
 @testset "remaining_existing_capacity" begin

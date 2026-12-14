@@ -12,6 +12,9 @@ const IPP_ALGORITHM_MAP = Dict(
     "MPPDCMERTransStorage" => MPPDCMERTransStorage(),
 )
 
+"The solves a lost-load or curtailment setting of `MPPDCSettings` can allow it in (see `BalanceSlack`)."
+const BALANCE_SLACK_MODES = ["never", "lower_only", "always"]
+
 """
 Settings for the MPPDC McCormick-envelope iteration used with `IPPOptions{MPPDCMERTransStorage}`.
 This struct is both the `IPPGroup.mppdc` config section and the settings the model uses.
@@ -39,6 +42,24 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
     max_build::Float64 = 500.0
     "Also solve the hand-written dual of each lower-level problem and warn if its objective differs from the lower level's. A check of the dual algebra that the upper level's dual-feasibility constraints repeat; it costs a second lower-level solve."
     check_lower_dual::Bool = false
+    "When lost load (unserved demand) is allowed: `never`; `lower_only`, in the lower-level solves that set the McCormick bounds but not in the upper level, so the IPP's decision serves all load; or `always`."
+    lost_load::String = "lower_only"
+    "Value of lost load (\$/MWh): the cost of each MWh of lost load."
+    value_of_lost_load::Float64 = 10000.0
+    "When green-technology subscription output can be curtailed: `never`, `lower_only` or `always` (see `lost_load`)."
+    curtail_green_tech::String = "always"
+    "Cost (\$/MWh) of curtailing green-technology subscription output."
+    green_tech_curtailment_cost::Float64 = 0.0
+    "When fixed imports (the negative part of net exports) can be curtailed: `never`, `lower_only` or `always` (see `lost_load`)."
+    curtail_imports::String = "lower_only"
+    "Cost (\$/MWh) of curtailing imports."
+    import_curtailment_cost::Float64 = 0.0
+    "When customer PV can be curtailed: `never`, `lower_only` or `always` (see `lost_load`). PV that the DER aggregator dispatches is not included."
+    curtail_dg::String = "lower_only"
+    "Cost (\$/MWh) of curtailing customer PV."
+    dg_curtailment_cost::Float64 = 0.0
+    "If set, only customer PV adopted in this year or later can be curtailed (as under a policy requiring new systems to be curtailable). If not set, all customer PV can be."
+    dg_curtailable_from_year::Maybe{Int} = nothing
 end
 
 config_checks(::Type{MPPDCSettings}) = (
@@ -49,6 +70,14 @@ config_checks(::Type{MPPDCSettings}) = (
     bound_adjust = InRange(0, 1; open_min = true, open_max = true),
     max_bound_size = InRange(0, nothing; open_min = true),
     max_build = InRange(0, nothing; open_min = true),
+    lost_load = OneOf(BALANCE_SLACK_MODES),
+    value_of_lost_load = InRange(0, nothing; open_min = true),
+    curtail_green_tech = OneOf(BALANCE_SLACK_MODES),
+    green_tech_curtailment_cost = InRange(0, nothing),
+    curtail_imports = OneOf(BALANCE_SLACK_MODES),
+    import_curtailment_cost = InRange(0, nothing),
+    curtail_dg = OneOf(BALANCE_SLACK_MODES),
+    dg_curtailment_cost = InRange(0, nothing),
 )
 
 function cross_setting_problems(::Type{MPPDCSettings}, s)
