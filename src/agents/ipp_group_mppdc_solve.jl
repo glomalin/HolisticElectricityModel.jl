@@ -70,15 +70,15 @@ end
 McCormick bounds for the upper-level problem, a `DualWindow` per term name in
 `MCCORMICK_TERMS`, of size `bound_size` around the lower-level duals.
 
-The duals come from `lower` if it solved (and `skip_lower` is false); they are then kept in
-`ipp.last_lower_duals`. Otherwise the last kept duals are used.
+The duals come from `lower`, built for `lower_years` (see `lower_level_years`), if it solved
+(and `skip_lower` is false); they are then kept in `ipp.last_lower_duals`. Otherwise the last
+kept duals are used.
 """
-function get_mccormick_bounds(lower, ipp, p_star, model_data; bound_size, skip_lower = false)
+function get_mccormick_bounds(lower, lower_years, ipp, p_star, model_data; bound_size, skip_lower = false)
     if !skip_lower && termination_status(lower) in (OPTIMAL, LOCALLY_SOLVED)
         @info("Lower-level problem completed successfully. Calculate and save McCormick bound parameters.")
-        year_shift = model_data.year(axes(lower[:y_E])[1][1]) - model_data.year(first(model_data.index_y))
         duals = Dict(
-            term.name => lower_level_duals(lower, term, ipp, p_star, model_data, year_shift)
+            term.name => lower_level_duals(lower, term, ipp, p_star, model_data, lower_years.year_shift)
             for term in MCCORMICK_TERMS
         )
         merge!(ipp.last_lower_duals, duals)
@@ -804,12 +804,12 @@ again with the presolve solver settings. The model is added to `jump_model`.
 Returns the model and the solver settings of its last solve.
 """
 function solve_lower_level!(
-    jump_model, ipp, ipp_opts, model_data, delta_t, window_length,
+    jump_model, ipp, ipp_opts, model_data, delta_t, years,
     customers, der_aggregator, green_developer,
 )
     function build_and_solve(solver)
         lower = ipp_cap_lower(
-            ipp, ipp_opts, model_data, delta_t, window_length,
+            ipp, ipp_opts, model_data, delta_t, years,
             customers, der_aggregator, green_developer, solver
         )
         return optimize_mppdc_model!(
@@ -842,11 +842,11 @@ repeat, doesn't match the lower level. Warns if the relative difference is above
 `LOWER_DUAL_CHECK_TOL` or either problem didn't solve.
 """
 function check_lower_level_dual(
-    lower, solver, ipp, ipp_opts, model_data, delta_t, window_length,
+    lower, solver, ipp, ipp_opts, model_data, delta_t, years,
     customers, der_aggregator, green_developer,
 )
     lower_dual = ipp_cap_lower_dual(
-        ipp, ipp_opts, model_data, delta_t, window_length,
+        ipp, ipp_opts, model_data, delta_t, years,
         customers, der_aggregator, green_developer, solver
     )
     optimize_mppdc_model!(
@@ -928,9 +928,11 @@ function solve_agent_problem_ipp_cap(
         @info "" bound_size lower_level_duality_gap skip_lower
 
         MPPDCMER_lower = nothing
+        lower_years = nothing
         if !skip_lower
+            lower_years = lower_level_years(ipp, model_data, window_length, customers, der_aggregator)
             MPPDCMER_lower, lower_solver = solve_lower_level!(
-                jump_model, ipp, ipp_opts, model_data, delta_t, window_length,
+                jump_model, ipp, ipp_opts, model_data, delta_t, lower_years,
                 customers, der_aggregator, green_developer,
             )
             if termination_status(MPPDCMER_lower) != OPTIMAL
@@ -952,7 +954,7 @@ function solve_agent_problem_ipp_cap(
             end
             if settings.check_lower_dual
                 check_lower_level_dual(
-                    MPPDCMER_lower, lower_solver, ipp, ipp_opts, model_data, delta_t, window_length,
+                    MPPDCMER_lower, lower_solver, ipp, ipp_opts, model_data, delta_t, lower_years,
                     customers, der_aggregator, green_developer,
                 )
             end
@@ -964,7 +966,7 @@ function solve_agent_problem_ipp_cap(
         )
 
         mcbnds = get_mccormick_bounds(
-            MPPDCMER_lower, ipp, p_star, model_data;
+            MPPDCMER_lower, lower_years, ipp, p_star, model_data;
             bound_size = bound_size, skip_lower = skip_lower,
         )
 

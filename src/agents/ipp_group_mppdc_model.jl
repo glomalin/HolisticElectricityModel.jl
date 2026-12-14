@@ -129,9 +129,29 @@ end
 
 ##################### add transmission and storage #####################
 
-function get_index_y(ipp, model_data, window_length)
+"""
+The years a lower-level model is built for, as a named tuple:
+
+- `index_y`: the `window_length` years starting at `ipp.current_year`. In a window's first
+  lower-level solve that is still the previous window's year, so the solve is the previous
+  year's problem.
+- `cust_year`, `dera_year`: the customers' and DER aggregator's years whose data the model
+  uses: their previous years if `index_y` isn't the current window, else their current years.
+- `year_shift`: how many years `index_y` is from the current window. The lower level's duals
+  are shifted by it to the current years (see `lower_level_duals`).
+"""
+function lower_level_years(ipp, model_data, window_length, customers, der_aggregator)
     current_year, _ = get_current_year(ipp, model_data)
-    return [Symbol(Int(yr)) for yr in current_year:(current_year + window_length - 1)]
+    index_y = [Symbol(Int(yr)) for yr in current_year:(current_year + window_length - 1)]
+    if index_y != model_data.index_y.elements
+        cust_year = customers.previous_year
+        dera_year = der_aggregator.previous_year
+    else
+        cust_year = customers.current_year
+        dera_year = der_aggregator.current_year
+    end
+    year_shift = current_year - model_data.year(first(model_data.index_y))
+    return (; index_y, cust_year, dera_year, year_shift)
 end
 
 "Sum of `param(year, idx...)` over the years of the current window up to and including `y`."
@@ -189,22 +209,11 @@ lower_level_capacity(ipp, model_data) = (
 Lower level optimization results are used to set variable bounds for McCormick-envelope Relaxation
 """
 function ipp_cap_lower(
-    ipp, ipp_opts, model_data, delta_t, window_length, 
+    ipp, ipp_opts, model_data, delta_t, years,
     customers, der_aggregator, green_developer, solver
 )
     MPPDCMER_lower = get_new_jump_model(solver)
-
-    index_y = get_index_y(ipp, model_data, window_length)
-
-    if index_y != model_data.index_y.elements
-        cust_year = customers.previous_year
-        dera_year = der_aggregator.previous_year
-        gd_year = green_developer.previous_year
-    else
-        cust_year = customers.current_year
-        dera_year = der_aggregator.current_year
-        gd_year = green_developer.current_year
-    end
+    (; index_y, cust_year, dera_year) = years
 
     # Variables
     @variable(
@@ -469,22 +478,11 @@ level's (see `check_lower_level_dual`). That checks the same dual algebra as the
 dual-feasibility constraints.
 """
 function ipp_cap_lower_dual(
-    ipp, ipp_opts, model_data, delta_t, window_length, 
+    ipp, ipp_opts, model_data, delta_t, years,
     customers, der_aggregator, green_developer, solver
 )
     MPPDCMER_lower_dual = get_new_jump_model(solver)
-
-    index_y = get_index_y(ipp, model_data, window_length)
-
-    if index_y != model_data.index_y.elements
-        cust_year = customers.previous_year
-        dera_year = der_aggregator.previous_year
-        gd_year = green_developer.previous_year
-    else
-        cust_year = customers.current_year
-        dera_year = der_aggregator.current_year
-        gd_year = green_developer.current_year
-    end
+    (; index_y, cust_year, dera_year) = years
 
     # Variables
     @variable(
