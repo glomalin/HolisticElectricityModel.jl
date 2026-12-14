@@ -176,9 +176,9 @@ function ipp_cap_lower(
 
     # Constraints
     vars = (; y_E, y_C, flow, charge_E, discharge_E, energy_E, charge_C, discharge_C, energy_C)
-    max_dispatch = lower_level_max_dispatch(ipp, model_data)
+    dispatch_limits = lower_level_dispatch_limits(ipp, model_data)
     add_dispatch_constraints!(
-        MPPDCMER_lower, ipp, model_data, index_y, vars, max_dispatch,
+        MPPDCMER_lower, ipp, model_data, index_y, vars, dispatch_limits,
         (y, z, h, m) -> customers.total_der_capacity_my_delay_update(y, z, h, m), cust_year, dera_year,
         customers, der_aggregator, green_developer, delta_t; name_suffix = "_lower",
     )
@@ -222,11 +222,11 @@ The lower level's limits on dispatch, as `add_dispatch_constraints!` takes them:
 generation (capacity times availability, at least 0 to absorb rounding) and storage power
 capacity. Also used for the same terms of the hand-written lower-level dual.
 """
-lower_level_max_dispatch(ipp, model_data) = (
-    gen_E = (y, p, k, z, d, t) -> max(0.0, ipp.rho_E_my(p, k, z, d, t) * (lower_capacity_E(ipp, model_data, y, p, k, z))),
-    gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) * (lower_capacity_C(ipp, model_data, y, p, k, z)),
-    stor_E = (y, p, s, z) -> lower_capacity_stor_E(ipp, model_data, y, p, s, z),
-    stor_C = (y, p, s, z) -> lower_capacity_stor_C(ipp, model_data, y, p, s, z),
+lower_level_dispatch_limits(ipp, model_data) = (
+    available_gen_E = (y, p, k, z, d, t) -> max(0.0, ipp.rho_E_my(p, k, z, d, t) * (lower_capacity_E(ipp, model_data, y, p, k, z))),
+    available_gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) * (lower_capacity_C(ipp, model_data, y, p, k, z)),
+    stor_capacity_E = (y, p, s, z) -> lower_capacity_stor_E(ipp, model_data, y, p, s, z),
+    stor_capacity_C = (y, p, s, z) -> lower_capacity_stor_C(ipp, model_data, y, p, s, z),
 )
 
 """
@@ -237,9 +237,11 @@ copies can't drift apart. They differ only in their inputs:
 
   - `vars`: the dispatch variables, a NamedTuple with fields `y_E`, `y_C`, `flow`, `charge_E`,
     `discharge_E`, `energy_E`, `charge_C`, `discharge_C`, `energy_C`.
-  - `max_dispatch`: functions giving what limits dispatch. `gen_E(y, p, k, z, d, t)` and
-    `gen_C(y, p, k, z, d, t)` are the available generation; `stor_E(y, p, s, z)` and
-    `stor_C(y, p, s, z)` are the storage power capacities. In the lower level these are numbers;
+  - `dispatch_limits`: functions giving what limits dispatch. `available_gen_E(y, p, k, z, d, t)`
+    and `available_gen_C(y, p, k, z, d, t)` are the most each technology can generate in each
+    hour (capacity times availability); `stor_capacity_E(y, p, s, z)` and
+    `stor_capacity_C(y, p, s, z)` are the storage power capacities, from which the energy,
+    charge and discharge limits follow. In the lower level these are numbers;
     in the upper level they are p_star's capacity expressions and the other IPPs' numbers.
   - `der_capacity(y, z, h, m)`: customers' DG capacity in year `y`.
   - `cust_year`, `dera_year`: the customer and DER aggregator years for the aggregated BTM PV and
@@ -248,7 +250,7 @@ copies can't drift apart. They differ only in their inputs:
 Each limit is written `limit - use >= 0`, the sense the McCormick terms' lower-level duals assume.
 """
 function add_dispatch_constraints!(
-    model, ipp, model_data, years, vars, max_dispatch, der_capacity, cust_year, dera_year,
+    model, ipp, model_data, years, vars, dispatch_limits, der_capacity, cust_year, dera_year,
     customers, der_aggregator, green_developer, delta_t; name_suffix,
 )
     (; y_E, y_C, flow) = vars
@@ -306,13 +308,13 @@ function add_dispatch_constraints!(
     model[name("gen_max_E")] = @constraint(
         model,
         [y in years, p in ipp.index_p, k in ipp.index_k_existing, z in index_z, d in index_d, t in index_t],
-        max_dispatch.gen_E(y, p, k, z, d, t) - y_E[y, p, k, z, d, t] >= 0,
+        dispatch_limits.available_gen_E(y, p, k, z, d, t) - y_E[y, p, k, z, d, t] >= 0,
         base_name = string(name("gen_max_E")),
     )
     model[name("gen_max_C")] = @constraint(
         model,
         [y in years, p in ipp.index_p, k in ipp.index_k_new, z in index_z, d in index_d, t in index_t],
-        max_dispatch.gen_C(y, p, k, z, d, t) - y_C[y, p, k, z, d, t] >= 0,
+        dispatch_limits.available_gen_C(y, p, k, z, d, t) - y_C[y, p, k, z, d, t] >= 0,
         base_name = string(name("gen_max_C")),
     )
     model[name("flow_lower")] = @constraint(
@@ -331,12 +333,12 @@ function add_dispatch_constraints!(
     storage = (
         (
             tag = "E", index_s = ipp.index_stor_existing, duration = ipp.stor_duration_existing,
-            rte = ipp.rte_stor_E_my, initial_energy = ipp.initial_energy_existing_my, cap = max_dispatch.stor_E,
+            rte = ipp.rte_stor_E_my, initial_energy = ipp.initial_energy_existing_my, cap = dispatch_limits.stor_capacity_E,
             charge = vars.charge_E, discharge = vars.discharge_E, energy = vars.energy_E,
         ),
         (
             tag = "C", index_s = ipp.index_stor_new, duration = ipp.stor_duration_new,
-            rte = ipp.rte_stor_C_my, initial_energy = ipp.initial_energy_new_my, cap = max_dispatch.stor_C,
+            rte = ipp.rte_stor_C_my, initial_energy = ipp.initial_energy_new_my, cap = dispatch_limits.stor_capacity_C,
             charge = vars.charge_C, discharge = vars.discharge_C, energy = vars.energy_C,
         ),
     )
@@ -514,7 +516,7 @@ function ipp_cap_lower_dual(
     z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
 
     # Objective
-    max_dispatch = lower_level_max_dispatch(ipp, model_data)
+    dispatch_limits = lower_level_dispatch_limits(ipp, model_data)
     objective_function_lower_dual = begin
         sum(
             sum(
@@ -543,13 +545,13 @@ function ipp_cap_lower_dual(
                 sum(
                     eta_lower[y, p, k, z, d, t] *
                     # adding this max to avoid rounding errors
-                    max_dispatch.gen_E(y, p, k, z, d, t) for p in ipp.index_p, k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    dispatch_limits.available_gen_E(y, p, k, z, d, t) for p in ipp.index_p, k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     lambda_lower[y, p, k, z, d, t] *
-                    max_dispatch.gen_C(y, p, k, z, d, t) for p in ipp.index_p, k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    dispatch_limits.available_gen_C(y, p, k, z, d, t) for p in ipp.index_p, k in ipp.index_k_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) + 
             (
@@ -559,63 +561,63 @@ function ipp_cap_lower_dual(
             (
                 sum(
                     theta_E_energy_lower[y, p, s, z, d, t] *
-                    ipp.stor_duration_existing(s) * max_dispatch.stor_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    ipp.stor_duration_existing(s) * dispatch_limits.stor_capacity_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     theta_E_discharge_lower[y, p, s, z, d, t] *
-                    ipp.rte_stor_E_my(y, p, z, s) * max_dispatch.stor_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    ipp.rte_stor_E_my(y, p, z, s) * dispatch_limits.stor_capacity_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     theta_E_charge_lower[y, p, s, z, d, t] *
-                    max_dispatch.stor_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    dispatch_limits.stor_capacity_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     pi_E_charge_lower[y, p, s, z, d, t] *
-                    ipp.stor_duration_existing(s) * max_dispatch.stor_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    ipp.stor_duration_existing(s) * dispatch_limits.stor_capacity_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     kappa_E_lower[y, p, s, z, d, t] *
-                    max_dispatch.stor_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    dispatch_limits.stor_capacity_E(y, p, s, z) for p in ipp.index_p, s in ipp.index_stor_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     theta_C_energy_lower[y, p, s, z, d, t] *
-                    ipp.stor_duration_new(s) * max_dispatch.stor_C(y, p, s, z)
+                    ipp.stor_duration_new(s) * dispatch_limits.stor_capacity_C(y, p, s, z)
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     theta_C_discharge_lower[y, p, s, z, d, t] *
-                    ipp.rte_stor_C_my(y, p, z, s) * max_dispatch.stor_C(y, p, s, z) 
+                    ipp.rte_stor_C_my(y, p, z, s) * dispatch_limits.stor_capacity_C(y, p, s, z) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
-                    theta_C_charge_lower[y, p, s, z, d, t] * max_dispatch.stor_C(y, p, s, z) 
+                    theta_C_charge_lower[y, p, s, z, d, t] * dispatch_limits.stor_capacity_C(y, p, s, z) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
                     pi_C_charge_lower[y, p, s, z, d, t] *
-                    ipp.stor_duration_new(s) * max_dispatch.stor_C(y, p, s, z) 
+                    ipp.stor_duration_new(s) * dispatch_limits.stor_capacity_C(y, p, s, z) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) - 
             (
                 sum(
-                    kappa_C_lower[y, p, s, z, d, t] * max_dispatch.stor_C(y, p, s, z) 
+                    kappa_C_lower[y, p, s, z, d, t] * dispatch_limits.stor_capacity_C(y, p, s, z) 
                     for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 )
             ) + 
@@ -1613,18 +1615,18 @@ function add_upper_primal_feasibility!(
         capacity_E, capacity_C, capacity_stor_E, capacity_stor_C,
     ) = registered(WMDER_IPP)
     vars = (; y_E, y_C, flow, charge_E, discharge_E, energy_E, charge_C, discharge_C, energy_C)
-    max_dispatch = (
-        gen_E = (y, p, k, z, d, t) -> ipp.rho_E_my(p, k, z, d, t) *
+    dispatch_limits = (
+        available_gen_E = (y, p, k, z, d, t) -> ipp.rho_E_my(p, k, z, d, t) *
             (p == p_star ? capacity_E[y, k, z] : planned_capacity_E(ipp, model_data, y, p, k, z)),
-        gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) *
+        available_gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) *
             (p == p_star ? capacity_C[y, k, z] : planned_capacity_C(ipp, model_data, y, p, k, z)),
-        stor_E = (y, p, s, z) ->
+        stor_capacity_E = (y, p, s, z) ->
             p == p_star ? capacity_stor_E[y, s, z] : planned_capacity_stor_E(ipp, model_data, y, p, s, z),
-        stor_C = (y, p, s, z) ->
+        stor_capacity_C = (y, p, s, z) ->
             p == p_star ? capacity_stor_C[y, s, z] : planned_capacity_stor_C(ipp, model_data, y, p, s, z),
     )
     add_dispatch_constraints!(
-        WMDER_IPP, ipp, model_data, model_data.index_y, vars, max_dispatch,
+        WMDER_IPP, ipp, model_data, model_data.index_y, vars, dispatch_limits,
         (y, z, h, m) -> customers.total_der_capacity_my(cust_year, z, h, m), cust_year, dera_year,
         customers, der_aggregator, green_developer, delta_t; name_suffix = "",
     )
