@@ -90,6 +90,20 @@ IPPGroup:
   #   max_bound_size: 0.9
   #   max_build: 500.0
   #   check_lower_dual: false
+  #   # Lost load and curtailment: "never", "lower_only" (only in lower-level
+  #   # solves that are infeasible without it) or "always"
+  #   lost_load: "lower_only"
+  #   value_of_lost_load: 10000.0
+  #   curtail_exports: "lower_only"
+  #   export_curtailment_cost: 1000.0
+  #   curtail_green_tech: "always"
+  #   green_tech_curtailment_cost: 20.0
+  #   curtail_imports: "lower_only"
+  #   import_curtailment_cost: 20.0
+  #   curtail_dg: "lower_only"
+  #   dg_curtailment_cost: 150.0
+  #   # If set, only customer PV adopted in this year or later can be curtailed
+  #   dg_curtailable_from_year: 2030
 
 # ------------------------------------------------------------------------------
 # Customer options

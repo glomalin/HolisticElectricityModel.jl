@@ -12,6 +12,12 @@ const IPP_ALGORITHM_MAP = Dict(
     "MPPDCMERTransStorage" => MPPDCMERTransStorage(),
 )
 
+"The solves a lost-load or curtailment setting of `MPPDCSettings` can allow it in (see `BalanceSlack`)."
+const BALANCE_SLACK_MODES = ["never", "lower_only", "always"]
+
+"The balance slacks (see `BalanceSlack`): lost load, undelivered exports, and the curtailment of each fixed injection."
+const BALANCE_SLACK_NAMES = [:lost_load, :curtail_exports, :curtail_green_tech, :curtail_imports, :curtail_dg]
+
 """
 Settings for the MPPDC McCormick-envelope iteration used with `IPPOptions{MPPDCMERTransStorage}`.
 This struct is both the `IPPGroup.mppdc` config section and the settings the model uses.
@@ -39,6 +45,28 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
     max_build::Float64 = 500.0
     "Also solve the hand-written dual of each lower-level problem and warn if its objective differs from the lower level's. A check of the dual algebra that the upper level's dual-feasibility constraints repeat; it costs a second lower-level solve."
     check_lower_dual::Bool = false
+    "When lost load (unserved demand) is allowed: `never`; `lower_only`, only in a lower-level solve (which sets the McCormick bounds) that is infeasible without it, and never in the upper level, so the IPP's decision serves all load; or `always`."
+    lost_load::String = "lower_only"
+    "Value of lost load (\$/MWh): the cost of each MWh of lost load. At least 0: lost load has no limit, so a negative value would make the lower level unbounded."
+    value_of_lost_load::Float64 = 10000.0
+    "When fixed exports (the positive part of net exports) can go undelivered: `never`, `lower_only` or `always` (see `lost_load`)."
+    curtail_exports::String = "lower_only"
+    "Cost (\$/MWh) of each MWh of exports not delivered: below `value_of_lost_load`, so exports go before native load, and above generators' variable costs, so they aren't dropped to save fuel. May be negative, as a credit."
+    export_curtailment_cost::Float64 = 1000.0
+    "When green-technology subscription output can be curtailed: `never`, `lower_only` or `always` (see `lost_load`)."
+    curtail_green_tech::String = "always"
+    "Cost (\$/MWh) of curtailing green-technology subscription output. The default is above the production tax credits (up to about \$16/MWh), so IPP generation backs down first; at 0 it ties with generation whose variable cost is 0, such as nuclear. May be negative, as a credit for curtailing."
+    green_tech_curtailment_cost::Float64 = 20.0
+    "When fixed imports (the negative part of net exports) can be curtailed: `never`, `lower_only` or `always` (see `lost_load`)."
+    curtail_imports::String = "lower_only"
+    "Cost (\$/MWh) of curtailing imports. The default is above the production tax credits (up to about \$16/MWh), so imports aren't curtailed to make room for generation that earns them. May be negative, as a credit for curtailing."
+    import_curtailment_cost::Float64 = 20.0
+    "When customer PV can be curtailed: `never`, `lower_only` or `always` (see `lost_load`). PV that the DER aggregator dispatches is not included."
+    curtail_dg::String = "lower_only"
+    "Cost (\$/MWh) of curtailing customer PV. The default is a typical retail price: what its owners lose on output they would have used. May be negative, as a credit for curtailing."
+    dg_curtailment_cost::Float64 = 150.0
+    "If set, only customer PV adopted in this year or later can be curtailed (as under a policy requiring new systems to be curtailable). If not set, all customer PV can be."
+    dg_curtailable_from_year::Maybe{Int} = nothing
 end
 
 config_checks(::Type{MPPDCSettings}) = (
@@ -49,6 +77,14 @@ config_checks(::Type{MPPDCSettings}) = (
     bound_adjust = InRange(0, 1; open_min = true, open_max = true),
     max_bound_size = InRange(0, nothing; open_min = true),
     max_build = InRange(0, nothing; open_min = true),
+    lost_load = OneOf(BALANCE_SLACK_MODES),
+    # lost load has no limit, so a negative cost would make the lower level unbounded; the
+    # curtailment costs may be negative (a credit for curtailing), since each has a limit
+    value_of_lost_load = InRange(0, nothing),
+    curtail_exports = OneOf(BALANCE_SLACK_MODES),
+    curtail_green_tech = OneOf(BALANCE_SLACK_MODES),
+    curtail_imports = OneOf(BALANCE_SLACK_MODES),
+    curtail_dg = OneOf(BALANCE_SLACK_MODES),
 )
 
 function cross_setting_problems(::Type{MPPDCSettings}, s)
@@ -206,6 +242,10 @@ mutable struct IPPGroup <: AbstractIPPGroup
     # Dual Variables (multi-year)
     miu_my::ParamArray
     LMP_my::ParamArray
+    "Lost load and curtailment (MWh) by balance slack (see `BalanceSlack`), in the saved upper-level solution; zero for slacks not in the upper level"
+    balance_slack_my::ParamArray
+    "The same in the lower-level solve whose duals set the saved solution's McCormick bounds, moved to the window's years"
+    balance_slack_lower_my::ParamArray
     "Existing generation capacity each IPP retired before the current window (capped at its existing capacity); `update_cumulative!` adds the first year of each finished window"
     x_R_cumu::ParamArray
     "New generation capacity each IPP built before the current window; `update_cumulative!` adds the first year of each finished window"
@@ -288,6 +328,12 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
         Symbol.(["min", "max"]),
         prose_name = "min_max",
         description = "minimum and maximum capacity of transmission lines",
+    )
+    index_balance_slack = Dimension(
+        "index_balance_slack",
+        copy(BALANCE_SLACK_NAMES),
+        prose_name = "balance slack",
+        description = "lost load and the curtailment of each fixed injection in the supply-demand balance",
     )
 
     debt_ratio = read_param("DebtRatio", input_dir, "DebtRatio", index_p)
@@ -558,6 +604,8 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
         initialize_param("x_stor_C_my", model_data.index_y, index_p, index_stor_new, model_data.index_z),
         initialize_param("miu_my", model_data.index_y, model_data.index_z, model_data.index_d, model_data.index_t),
         initialize_param("LMP_my", model_data.index_y, model_data.index_z, model_data.index_d, model_data.index_t),
+        initialize_param("balance_slack_my", model_data.index_y, index_balance_slack, model_data.index_z, model_data.index_d, model_data.index_t),
+        initialize_param("balance_slack_lower_my", model_data.index_y, index_balance_slack, model_data.index_z, model_data.index_d, model_data.index_t),
         initialize_param("x_R_cumu", index_p, index_k_existing, model_data.index_z),
         initialize_param("x_C_cumu", index_p, index_k_new, model_data.index_z),
         initialize_param("x_stor_R_cumu", index_p, index_stor_existing, model_data.index_z),
@@ -802,6 +850,18 @@ function save_results(
         [:Year, :Zone, :Day, :Time],
         :MarginalCost,
         joinpath(export_file_path, "LMP.csv"),
+    )
+    save_param(
+        ipps.balance_slack_my.values,
+        [:Year, :Slack, :Zone, :Day, :Time],
+        :Energy_MWh,
+        joinpath(export_file_path, "lost_load_curtailment.csv"),
+    )
+    save_param(
+        ipps.balance_slack_lower_my.values,
+        [:Year, :Slack, :Zone, :Day, :Time],
+        :Energy_MWh,
+        joinpath(export_file_path, "lost_load_curtailment_lower.csv"),
     )
     save_param(
         ipps.charge_E_my.values,

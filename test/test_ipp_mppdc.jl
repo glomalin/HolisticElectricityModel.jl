@@ -1,6 +1,7 @@
-# Tests of the MPPDC iteration helpers in src/agents/ipp_group.jl: the settings checks, the
-# remaining-capacity check, IIS reports, and the end-of-year result check. IISes are computed
-# with HiGHS; other models use MOI's MockOptimizer to set a termination status without solving.
+# Tests of the MPPDC helpers: the settings checks, the balance slacks (lost load and
+# curtailment), the remaining-capacity check, IIS reports, and the end-of-year result check.
+# Models are solved with HiGHS, or use MOI's MockOptimizer to set a termination status without
+# solving.
 
 using Test
 using JuMP
@@ -40,6 +41,159 @@ end
     @test_throws r"acceptable_duality_gap \(0.2\) is less than preferred_duality_gap \(0.3\)" ipp_options(
         preferred_duality_gap = 0.3,
     )
+    @test_throws r"curtail_dg: \"sometimes\" is not one of never, lower_only, always" ipp_options(curtail_dg = "sometimes")
+    # lost load has no limit, so it can't be a credit; curtailment, which has one, can
+    @test_throws r"value_of_lost_load" ipp_options(value_of_lost_load = -1.0)
+    @test ipp_options(dg_curtailment_cost = -1.0).mppdc.dg_curtailment_cost == -1.0
+end
+
+@testset "balance slacks: limits and modes" begin
+    # One zone and customer group. Hour t1 exports 5 MW and t2 imports 3 MW (eximport_my is net
+    # export). PV has availability 0.5, and 20 MW of it, from before the run, plus 10 MW adopted in
+    # each of 2021 and 2022. The DER aggregator dispatches a quarter of the PV; losses are 10%.
+    years = [Symbol("2021"), Symbol("2022")]
+    z_h_map = HEM.DimensionSet{2}(
+        "index_z_h_map", "", "", (HEM.Dimension("index_z", [:z1]), HEM.Dimension("index_h", [:h1])), [(:z1, :h1)],
+    )
+    model_data = (index_y_fix = years, index_z_h_map = z_h_map, year = y -> parse(Int, string(y)))
+    ipp = (
+        eximport_my = (y, z, d, t) -> t == :t1 ? 5.0 : -3.0, rho_C_my = (p, j, z, d, t) -> 0.4, loss_dist = 0.1,
+    )
+    customers = (rho_DG = (h, m, z, d, t) -> 0.5, x_DG_new_my = (y, h, z, m) -> 10.0)
+    der_aggregator = (aggregation_level = (y, z) -> 0.25,)
+    green_developer = (index_j = [:wind], green_tech_buildout_my = (y, j, z, h) -> 50.0)
+    pv_capacity(y, z, h, m) = 20.0 + 10.0 * (model_data.year(y) - 2020)
+    slacks(with_lower_only; settings...) = HEM.balance_slacks(
+        MPPDCSettings(; settings...), ipp, model_data, customers, der_aggregator, green_developer,
+        (; dera_year = :unused); with_lower_only, der_capacity = pv_capacity, dg_year = identity,
+    )
+    limits(slacks, y) = Dict(s.name => isnothing(s.limit) ? nothing : [s.limit(y, :z1, :d1, t) for t in (:t1, :t2)] for s in slacks)
+
+    in_2022 = limits(slacks(true), years[2])
+    @test isnothing(in_2022[:lost_load])
+    @test in_2022[:curtail_exports] == [5.0, 0.0]
+    @test in_2022[:curtail_imports] == [0.0, 3.0]
+    @test in_2022[:curtail_green_tech] ≈ [40.0, 40.0]             # 0.4 * (50 + 50)
+    @test in_2022[:curtail_dg] ≈ fill(0.5 * 40 * 0.75 * 1.1, 2)
+    # only PV adopted from 2022 on
+    @test limits(slacks(true; dg_curtailable_from_year = 2022), years[2])[:curtail_dg] ≈ fill(0.5 * 10 * 0.75 * 1.1, 2)
+    @test limits(slacks(true; dg_curtailable_from_year = 2022), years[1])[:curtail_dg] == [0.0, 0.0]
+
+    # lost load and undelivered exports add supply; curtailment removes it
+    @test Dict(s.name => s.sign for s in slacks(true)) == Dict(
+        :lost_load => 1, :curtail_exports => 1, :curtail_green_tech => -1, :curtail_imports => -1, :curtail_dg => -1,
+    )
+    # without the lower_only slacks, only green tech's is left by default
+    @test [s.name for s in slacks(false)] == [:curtail_green_tech]
+    @test [s.name for s in slacks(false; lost_load = "always", curtail_green_tech = "never")] == [:lost_load]
+    @test :curtail_green_tech ∉ [s.name for s in slacks(true; curtail_green_tech = "never")]
+end
+
+@testset "balance slacks: solve_with_fallback" begin
+    # a generator of at most 6 MW, and lost load if it's in the model's slacks, meet demand
+    lost_load = HEM.BalanceSlack(:lost_load, "lower_only", 1.0, 100.0, nothing)
+    function solve(demand; solvers = [:default, :presolve], fallback_slacks = [lost_load])
+        tried = []
+        model, solver = HEM.solve_with_fallback(solvers, HEM.BalanceSlack[], fallback_slacks) do slacks, solver
+            push!(tried, (length(slacks), solver))
+            model = Model(HiGHS.Optimizer)
+            set_silent(model)
+            @variable(model, 0 <= g <= 6)
+            @variable(model, 0 <= unserved <= (isempty(slacks) ? 0 : Inf))
+            @constraint(model, g + unserved == demand)
+            optimize!(model)
+            return model
+        end
+        return termination_status(model), solver, tried
+    end
+    # feasible, even if only just: the slack is never added
+    @test solve(6.0) == (MOI.OPTIMAL, :default, [(0, :default)])
+    # infeasible with every solver setting: solved with the slack
+    @test_logs (:info, r"Retrying") (:warn, r"lower_only slacks: lost_load") begin
+        @test solve(10.0) == (MOI.OPTIMAL, :default, [(0, :default), (0, :presolve), (1, :default)])
+    end
+    # infeasible, with no lower_only slacks to add
+    @test solve(10.0; fallback_slacks = HEM.BalanceSlack[]) ==
+          (MOI.INFEASIBLE, :presolve, [(0, :default), (0, :presolve)])
+end
+
+@testset "balance slacks: primal and dual" begin
+    # One zone and hour: a generator (6 MW, $1/MWh), lost load ($100/MWh) and two kinds of
+    # curtailment (4 MW at $2/MWh, 8 MW at $3/MWh) meet net demand D. The generator's part of the
+    # primal and dual is written here and the slacks' part comes from the helpers.
+    years, hour = [:y1], (:y1, :z1, :d1, :t1)
+    days, delta_t = 5.0, 2.0
+    model_data = (index_z = [:z1], index_d = [:d1], index_t = [:t1], omega = d -> days)
+    slacks = [
+        HEM.BalanceSlack(:lost_load, "always", 1.0, 100.0, nothing),
+        HEM.BalanceSlack(:curtail_imports, "always", -1.0, 2.0, (y, z, d, t) -> 4.0),
+        HEM.BalanceSlack(:curtail_dg, "always", -1.0, 3.0, (y, z, d, t) -> 8.0),
+    ]
+    function solve(D)
+        primal = Model(HiGHS.Optimizer)
+        set_silent(primal)
+        @variable(primal, 0 <= g <= 6)
+        supply = HEM.add_balance_slacks!(primal, slacks, years, model_data; name_suffix = "")
+        @constraint(primal, g + supply(hour...) == D)
+        @expression(primal, slack_cost, HEM.balance_slack_cost(primal, slacks, model_data, delta_t, :y1))
+        @objective(primal, Min, days * delta_t * g + slack_cost)
+        optimize!(primal)
+
+        dual = Model(HiGHS.Optimizer)
+        set_silent(dual)
+        @variable(dual, miu[years, [:z1], [:d1], [:t1]])
+        @variable(dual, eta >= 0)
+        @constraint(dual, days * delta_t - miu[hour...] + eta >= 0)
+        HEM.add_balance_slack_duals!(dual, slacks, years, model_data, delta_t, miu; name_suffix = "")
+        @expression(dual, slack_limits, HEM.balance_slack_dual_objective(dual, slacks, model_data, :y1))
+        @objective(dual, Max, miu[hour...] * D - 6 * eta + slack_limits)
+        optimize!(dual)
+
+        # The generator's profit, directly and as upper_objective writes it: the dual objective
+        # without the generator's own capacity term, less all operating costs.
+        cost = days * delta_t * value(g)
+        profit = value(miu[hour...]) * value(g) - cost
+        linearized = value(miu[hour...]) * D + value(slack_limits) - cost - value(slack_cost)
+        return (; primal = objective_value(primal), dual = objective_value(dual), profit, linearized)
+    end
+    @testset "$(case)" for (case, D, cost) in [
+        ("no slack used", 3.0, 3 * 1),
+        ("shortfall: lost load", 10.0, 6 * 1 + 4 * 100),
+        ("surplus: the cheaper curtailment at its limit", -5.0, 4 * 2 + 1 * 3),
+    ]
+        result = solve(D)
+        @test result.primal ≈ days * delta_t * cost
+        @test result.dual ≈ result.primal
+        @test result.linearized ≈ result.profit atol = 1e-6
+    end
+end
+
+@testset "balance slacks: save_balance_slacks!" begin
+    y2021, y2022 = Symbol("2021"), Symbol("2022")
+    model_data = (
+        index_y = [y2022], index_z = [:z1], index_d = [:d1], index_t = [:t1],
+        year = y -> parse(Int, string(y)),
+    )
+    dim(name, elements) = HEM.Dimension(name, elements)
+    param() = HEM.initialize_param(
+        "balance_slack_my", dim("index_y", [y2021, y2022]), dim("index_balance_slack", copy(HEM.BALANCE_SLACK_NAMES)),
+        dim("index_z", [:z1]), dim("index_d", [:d1]), dim("index_t", [:t1]),
+    )
+    # a solved lower level built for the previous year (year_shift = -1), with 3 MWh of lost load
+    model = Model(HiGHS.Optimizer)
+    set_silent(model)
+    @variable(model, 3 <= lost_load[[y2021], [:z1], [:d1], [:t1]] <= 3)
+    model.ext[:balance_slacks] = [HEM.BalanceSlack(:lost_load, "lower_only", 1.0, 1.0, nothing)]
+    optimize!(model)
+
+    saved = param()
+    HEM.save_balance_slacks!(saved, model, model_data, -1)
+    @test saved(y2022, :lost_load, :z1, :d1, :t1) == 3.0  # moved to the window's year
+    @test saved(y2022, :curtail_dg, :z1, :d1, :t1) == 0.0  # not in the model
+    @test saved(y2021, :lost_load, :z1, :d1, :t1) == 0.0   # outside the window: untouched
+
+    HEM.save_balance_slacks!(saved, nothing, model_data, 0)
+    @test saved(y2022, :lost_load, :z1, :d1, :t1) == 0.0
 end
 
 @testset "remaining_existing_capacity" begin

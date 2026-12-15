@@ -16,8 +16,8 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Run configuration defined once in `src`, with Configurations.jl | #69 | merged; integration test passed |
 | 1. Fix the failure path, add diagnostics and MPPDC settings | #68 | merged |
 | Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
-| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75, 2b: #78, 2c: draft | 2a merged (integration check identical, job 20294776); 2b merged (integration check: same path, slightly different solutions, accepted; job 20298253); 2c in review |
-| Lost load and curtailment in the dispatch both levels share | not started | after 2c, before the Years PR; changes results, so its own PR (step 3, item 2, moved earlier; see "Years" below) |
+| 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75, 2b: #78, 2c: #79 | 2a merged (integration check identical, job 20294776); 2b merged (integration check: same path, slightly different solutions, accepted; job 20298253); 2c merged (integration check identical, job 20358803) |
+| Lost load and curtailment in the dispatch both levels share | #80, in review | before the Years PR; changes results, so its own PR (step 3, item 2, moved earlier; see "Lost load and curtailment" below) |
 | Build every lower-level solve for the current window's years | not started | after the lost-load and curtailment PR; changes results (see "Years" below) |
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
@@ -64,6 +64,59 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 - **DG capacity.** The supply-demand balance takes `customers.total_der_capacity_my_delay_update(y, …)` in the lower level, refreshed at the start of each IPP solve, and `customers.total_der_capacity_my(cust_year, …)` in the upper level for every year of the window. The comment at the start of `solve_agent_problem_ipp_cap` notes that `total_pv_stor_capacity_my`, used by both levels for aggregated BTM PV and storage, has no delayed copy (#79 review). Use one source per year. Also check `update_total_capacity!`: it adds `x_DG_new` (`.+=`) on every call, so with `max_iterations > 1` the customers' and the IPP's totals would seem to count a year's adoption once per equilibrium iteration.
 - **DER capacities set by mutation.** `set_der_capacity_years!` passes a year by overwriting state: `ipp1`'s DER aggregator storage and PV capacity in `x_stor_E_my`/`x_E_my`, and `customers.rho_DG` for BTM storage, which the regulator and customer adoption also read. It sets the previous year's before the loop and the current year's after each lower-level solve. But `lower_level_years` picks the current years when `ipp.current_year` is already the current window (a later equilibrium iteration), so the two can disagree in that solve. The comments there ("Only update here on first year? Or find a better place to initialize?", "Only update in customers") point the same way (#79 review). Have the builders read each year's values directly (`rho_DG_my`, `dera_stor_my`, `dera_pv_my`), and leave `customers.rho_DG` to the customers.
 - **A feasible lower level.** The lower level can't change capacity, so the current year's net load may not fit the fleet it's given, whether short or, as in scenario-3, in surplus. Lost load and curtailment in the lower level (step 3, item 2) make it always solvable. Decided (#79 review): they come first, in their own PR, so each change in results is measured on its own.
+
+### Lost load and curtailment
+
+Decided in the #79 review (2026-12-14): its own PR, stacked on 2c, before the Years PR. The supply-demand balance gets slack variables, each indexed by (y, z, d, t). IPP generation needs none, because its dispatch can already go to zero.
+- **Lost load** adds supply, at `value_of_lost_load` (default \$10,000/MWh).
+- **Undelivered exports** add supply too, up to the positive part of `eximport_my`, at `export_curtailment_cost` (default \$1,000/MWh): below VOLL, so exports go before native load, and above generators' variable costs, so they aren't dropped to save fuel. There's no export price in the data, so the default is a convention.
+- **Curtailment** removes supply, each source at its own cost and up to what that source injects:
+  - green-tech subscription output (default \$20/MWh, above the production tax credits, so IPP generation backs down first);
+  - imports, the negative part of `eximport_my` (default \$20/MWh, above the production tax credits);
+  - customer PV, less the share the DER aggregator dispatches (default \$150/MWh, a typical retail price). With `dg_curtailable_from_year` set, only PV adopted from that year on counts, as under a policy requiring new systems to be curtailable.
+
+Each slack has a mode in `MPPDCSettings`:
+- `never`;
+- `lower_only`: only in a lower level that is infeasible without it (and its hand-written dual), so there are still duals to set the McCormick bounds. Never in the upper level, so the IPP's decision does without it;
+- `always`.
+
+Defaults: green-tech curtailment `always`; lost load, undelivered exports, and import and DG curtailment `lower_only`. The model is coarse, so the final solve should serve all load.
+
+`lower_only` slacks were first in every lower-level solve. The integration run of da0819d (job 20372781) showed that they change prices, and so the McCormick bounds, even where the lower level is feasible without them:
+- DG curtailment at \$0 was used wherever the price would be negative, displacing IPP output that earns a production tax credit. Hence also the new cost defaults.
+- In the 2023 peak hour capacity exactly met load, so the price wasn't unique, and a rounding-size amount of undelivered exports set it at \$1,000. The upper level's LMP was \$1,142, against \$108 in the base.
+
+So the lower level is now solved without them first, and with them only if it's infeasible (`solve_with_fallback`).
+
+Integration runs of d3f7f1e, which has that fallback, against ee7f324. Green-tech curtailment still cost \$0:
+- **BA-level WM and VIU (job 20374689).** VIU is identical. WM's LMPs match, builds differ by at most 0.025 MW, and no slack is used.
+- **WM with supply choice (job 20374692).** Same number of iterations and nearly the same gaps; 2023 revenue requirement -0.04%. Green-tech curtailment was 277 GWh in 2023 (about 6% of subscriptions), and nuclear output rose by almost as much. Both cost \$0, so the split was arbitrary. Hence the \$20/MWh default.
+- **Supply choice with every slack `always` (job 20374749).** Against the default modes, the 2023 revenue requirement is 20% higher and new builds are 2,939 MW instead of 846 MW. The IPP retires about 1,330 MW of gas-cc in p131 over 2022-2023, and undelivered exports then set LMPs of about \$1,071 in four 2023 time slots. That supports `lower_only` for exports. Why it also builds more wind and PV isn't explained; the gaps are larger too (up to 4.9%).
+
+Neither default-settings run needed the fallback, so only the LP checks below have exercised it.
+
+The slacks are a table (`BalanceSlack`), like the McCormick terms. In the upper level they add:
+- the lower level's primal rows (in the shared dispatch builder);
+- dual-feasibility rows (`cost − sign·miu + nu ≥ 0`);
+- the dual objective's `− nu·limit` terms, in strong duality and the gap;
+- the same terms, plus the slack costs, in the upper objective's linearized profit term.
+
+The limits are data, so there are no new McCormick terms. Each solve logs the lost load and curtailment it uses. They are written out, by slack, zone and hour:
+- `lost_load_curtailment.csv`, from the saved upper-level solution;
+- `lost_load_curtailment_lower.csv`, from the lower-level solve whose duals set that solution's McCormick bounds, moved to the window's years. For `lower_only` slacks this is the only record, since the upper level has none, and it is zero unless that lower level needed them.
+
+Later, to consider:
+- **Green-tech curtailment cost.** For now it's a flat setting (default \$20/MWh). The green-developer PPA price (`ppa_my`) doesn't fit: it levelizes sunk CapEx and FOM over subscribed MWh, is indexed by year and customer type rather than technology, and is set only for each year's new vintage. A consistent alternative is what the model already implies for the same technologies when the IPP owns them: curtailing gives up `PTC_new − v_C` per MWh (about the PTC for wind; possibly negative for biopower, which saves fuel). That needs green curtailment per technology, `(y, j, z, d, t)`, and perhaps a floor at 0 (#80 discussion).
+- **DG curtailment cost from retail prices.** What an owner loses is the retail price on output they would have used, and the excess-generation rate on the rest. The previous year's retail price could replace the flat default. Not the excess rate alone: under `ExcessMarginalCost` it is the LMP, lowest (even negative) just when there's a surplus, and under `ExcessZero` it is 0. The first year has no previous price, only the regulator's \$10/MWh placeholder, which is below the production tax credits: raise it or make it configurable. Do this with the curtailment changes to the other agents (below), after the Years PR settles which year is the previous one (#80 discussion).
+- **Curtailment in the other agents.** The regulator's rates and DG compensation, customers' DER adoption and supply choice, and the green developer's PPA price all assume DG and green-tech output is fully delivered. Curtailment in the saved (upper-level) solution should feed back to them: less PV output for bills and adoption, less green output for subscriptions. With the defaults only green-tech curtailment can be in that solution (DG curtailment is `lower_only`); `lost_load_curtailment.csv` shows whether it is. It's a separate follow-up after the Years PR, not part of it: the Years PR is about what the IPP reads, while this is what other agents read from it, with its own design questions (who bears curtailment, whether it's compensated).
+
+DER aggregator PV and other IPP generation need no slack: their dispatch can go to zero, so their curtailment is available capacity times availability less `y_E`/`y_C`.
+
+Checks:
+- with every mode `never`, the LP files are byte-identical to 2c's;
+- with the defaults and with `always`, the hand-written lower dual's objective matches the lower level's (`check_lower_dual`), also where demand is scaled to 2 or 0 to make the lower level infeasible without the `lower_only` slacks;
+- unit tests cover the slacks' limits, signs and modes, a one-hour primal and dual with shortfall, surplus and neither, and when the `lower_only` slacks are added;
+- two integration runs: the BA-level WM and VIU cases, and the WM case with supply choice, since without it there's no green-tech output to curtail.
 
 **Order after step 2.** #71 and step 3 change results, so they come after the refactor, and one baseline serves it and #71. They are also simpler on the new structure: #71 is a change in one place in the now-short loop; the new bound windows (step 3, items 1 and 3) go in the single table-driven dual-window code from 2a; and curtailment (item 2) goes in the dispatch builder 2b shares between the levels.
 

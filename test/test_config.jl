@@ -122,7 +122,9 @@ end
     @test saved["RunOptions"]["output_dir"] == output_dir
     @test saved["DERAggregator"] == to_dict(HEM.DERAggregatorConfig(); include_defaults = true)
     @test Set(keys(saved["Regulator"])) == Set(string.(fieldnames(HEM.RegulatorConfig)))
-    @test Set(keys(saved["IPPGroup"]["mppdc"])) == Set(string.(fieldnames(MPPDCSettings)))
+    # (unset optional settings, like dg_curtailable_from_year, are left out)
+    @test Set(keys(saved["IPPGroup"]["mppdc"])) ==
+          Set(string(f) for f in fieldnames(MPPDCSettings) if !isnothing(getfield(MPPDCSettings(), f)))
     @test !haskey(saved, "LocalDistributionRateMaker")
 
     # loading the saved file gives back the same configuration, apart from output_dir

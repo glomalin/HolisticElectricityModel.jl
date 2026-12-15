@@ -45,6 +45,7 @@ function solve_agent_problem_ipp_cap(
     WMDER_IPP = nothing
     upper_level_ever_solved = false
     lower_level_conflict_reported = false
+    bounds_lower = nothing
 
     # The first lower-level solve uses the previous year's DER capacities; the upper level, and
     # any later lower-level solves, use the current year's.
@@ -66,13 +67,15 @@ function solve_agent_problem_ipp_cap(
                 jump_model, ipp, ipp_opts, model_data, delta_t, lower_years,
                 customers, der_aggregator, green_developer,
             )
+            log_balance_slack_use(MPPDCMER_lower, model_data, delta_t, "Lower level")
             if termination_status(MPPDCMER_lower) != OPTIMAL
                 @warn "Lower-level problem for $(p_star) in $(iteration_year) terminated as " *
-                      "$(termination_status(MPPDCMER_lower)) with both solver settings " *
+                      "$(termination_status(MPPDCMER_lower)) with every solver setting tried " *
                       "(primal status $(primal_status(MPPDCMER_lower)))."
-                # The lower level dispatches fixed capacities with no unserved-energy slack,
-                # so an IIS here can show a capacity shortfall. Computing an IIS can be slow,
-                # so only the first failure for this IPP and year is reported.
+                # The lower level dispatches fixed capacities. It should be feasible with lost load
+                # and curtailment allowed (see solve_lower_level!); where they're set to `never`,
+                # an IIS here can show a capacity shortfall or surplus. Computing an IIS can be
+                # slow, so only the first failure for this IPP and year is reported.
                 if !lower_level_conflict_reported &&
                    termination_status(MPPDCMER_lower) in (INFEASIBLE, INFEASIBLE_OR_UNBOUNDED)
                     lower_level_conflict_reported = true
@@ -86,7 +89,7 @@ function solve_agent_problem_ipp_cap(
             if settings.check_lower_dual
                 check_lower_level_dual(
                     MPPDCMER_lower, lower_solver, ipp, ipp_opts, model_data, delta_t, lower_years,
-                    customers, der_aggregator, green_developer,
+                    MPPDCMER_lower.ext[:balance_slacks], customers, der_aggregator, green_developer,
                 )
             end
         end
@@ -96,13 +99,20 @@ function solve_agent_problem_ipp_cap(
             der_aggregator.current_year, customers.current_year,
         )
 
+        if !skip_lower && termination_status(MPPDCMER_lower) in (OPTIMAL, LOCALLY_SOLVED)
+            # the lower level whose duals set this iteration's McCormick bounds
+            bounds_lower = (model = MPPDCMER_lower, years = lower_years)
+        end
         mcbnds = get_mccormick_bounds(
             MPPDCMER_lower, lower_years, ipp, p_star, model_data;
             bound_size = bound_size, skip_lower = skip_lower,
         )
 
+        upper_slacks = upper_level_balance_slacks(
+            settings, ipp, model_data, customers, der_aggregator, green_developer,
+        )
         WMDER_IPP = ipp_cap_upper(
-            mcbnds, ipp, ipp_opts, p_star, model_data, delta_t,
+            mcbnds, upper_slacks, ipp, ipp_opts, p_star, model_data, delta_t,
             regulator, customers, der_aggregator, green_developer;
             max_build = settings.max_build,
         )
@@ -117,6 +127,7 @@ function solve_agent_problem_ipp_cap(
             continue
         end
         upper_level_ever_solved = true
+        log_balance_slack_use(WMDER_IPP, model_data, delta_t, "Upper level")
 
         lower_level_duality_gap = ipp_calc_duality_gap(
             WMDER_IPP, ipp, p_star, model_data, delta_t,
@@ -128,7 +139,7 @@ function solve_agent_problem_ipp_cap(
 
             ipp_cap_save_results(
                 WMDER_IPP, ipp, p_star, model_data, delta_t,
-                customers, der_aggregator, green_developer, regulator
+                customers, der_aggregator, green_developer, regulator, bounds_lower,
             )
         end
 
@@ -178,37 +189,65 @@ function set_der_capacity_years!(ipp, customers, der_aggregator, model_data, der
 end
 
 """
-Build and solve the lower-level problem. If it doesn't solve to optimality, build and solve it
-again with the presolve solver settings. The model is added to `jump_model`.
+Build and solve the lower-level problem, first without the `lower_only` balance slacks and, if it's
+infeasible, again with them (see `solve_with_fallback`). The model is added to `jump_model`.
 
-Returns the model and the solver settings of its last solve.
+Returns the model and the solver settings of its last solve. The model's slacks are in
+`model.ext[:balance_slacks]`.
 """
 function solve_lower_level!(
     jump_model, ipp, ipp_opts, model_data, delta_t, years,
     customers, der_aggregator, green_developer,
 )
-    function build_and_solve(solver)
-        lower = ipp_cap_lower(
-            ipp, ipp_opts, model_data, delta_t, years,
+    solvers = [
+        ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower"],
+        ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower_presolve"],
+    ]
+    slacks, fallback_slacks = (
+        lower_level_balance_slacks(
+            ipp_opts.mppdc, ipp, model_data, customers, der_aggregator, green_developer, years; with_lower_only,
+        ) for with_lower_only in (false, true)
+    )
+    lower, solver = solve_with_fallback(solvers, slacks, fallback_slacks) do slacks, solver
+        model = ipp_cap_lower(
+            ipp, ipp_opts, model_data, delta_t, years, slacks,
             customers, der_aggregator, green_developer, solver
         )
         return optimize_mppdc_model!(
-            lower, "MPPDC lower level primal",
+            model, "MPPDC lower level primal",
             "optimize! MPPDC McCormic Envelope Relaxation lower level primal",
         )
     end
-
-    solver = ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower"]
-    lower = build_and_solve(solver)
     push!(jump_model, lower)
-    if termination_status(lower) != OPTIMAL
-        @info "Lower-level problem terminated as $(termination_status(lower)). " *
-              "Retrying with the presolve solver settings."
-        solver = ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower_presolve"]
-        lower = build_and_solve(solver)
-        jump_model[end] = lower
-    end
     return lower, solver
+end
+
+"""
+Solve the lower level with `slacks`, and only if it's infeasible solve it with `fallback_slacks`,
+which add the `lower_only` ones. A slack the lower level doesn't need can still set its prices,
+and through them the McCormick bounds, so the `lower_only` slacks stay out of a feasible model.
+
+`build_and_solve(slacks, solver)` returns a solved model. Each set of slacks is tried with each
+of `solvers` (solver settings) until one is optimal. Returns the last model and its solver.
+"""
+function solve_with_fallback(build_and_solve, solvers, slacks, fallback_slacks)
+    function try_solvers(slacks)
+        for (i, solver) in enumerate(solvers)
+            model = build_and_solve(slacks, solver)
+            (termination_status(model) == OPTIMAL || i == length(solvers)) && return model, solver
+            @info "Lower-level problem terminated as $(termination_status(model)). " *
+                  "Retrying with the next solver settings."
+        end
+    end
+
+    model, solver = try_solvers(slacks)
+    added = setdiff([s.name for s in fallback_slacks], [s.name for s in slacks])
+    if termination_status(model) in (INFEASIBLE, INFEASIBLE_OR_UNBOUNDED) && !isempty(added)
+        @warn "Lower-level problem is infeasible ($(termination_status(model))). Solving it again " *
+              "with the lower_only slacks: $(join(added, ", "))."
+        model, solver = try_solvers(fallback_slacks)
+    end
+    return model, solver
 end
 
 """
@@ -220,6 +259,23 @@ function optimize_mppdc_model!(model, description, timer_label)
         optimize!(model)
     end
     return model
+end
+
+"""
+Log the lost load and curtailment (MWh, weighted by representative day) in a solved `model`,
+for each balance slack used (see `BalanceSlack`).
+"""
+function log_balance_slack_use(model, model_data, delta_t, description)
+    has_values(model) || return
+    for s in get(model.ext, :balance_slacks, BalanceSlack[])
+        x = model[s.name]
+        total = sum(
+            model_data.omega(d) * delta_t * value(x[y, z, d, t])
+            for y in axes(x)[1], z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+        )
+        total > 1e-6 && @info "$(description) $(s.name): $(round(total; sigdigits = 4)) MWh"
+    end
+    return
 end
 
 """
@@ -310,11 +366,11 @@ repeat, doesn't match the lower level. Warns if the relative difference is above
 `LOWER_DUAL_CHECK_TOL` or either problem didn't solve.
 """
 function check_lower_level_dual(
-    lower, solver, ipp, ipp_opts, model_data, delta_t, years,
+    lower, solver, ipp, ipp_opts, model_data, delta_t, years, slacks,
     customers, der_aggregator, green_developer,
 )
     lower_dual = ipp_cap_lower_dual(
-        ipp, ipp_opts, model_data, delta_t, years,
+        ipp, ipp_opts, model_data, delta_t, years, slacks,
         customers, der_aggregator, green_developer, solver
     )
     optimize_mppdc_model!(
@@ -459,13 +515,14 @@ function ipp_calc_duality_gap(
     end
     (; y_E, y_C) = registered(WMDER_IPP)
     products = exact_products(WMDER_IPP, p_star)
+    slacks = WMDER_IPP.ext[:balance_slacks]
     # Only one IPP is supported (#77); see git history for the earlier multi-IPP draft.
     for y in model_data.index_y
-        lower_level_primal_obj[1, y] = value(lower_primal_objective(WMDER_IPP, ipp, model_data, delta_t, y_E, y_C, y))
+        lower_level_primal_obj[1, y] = value(lower_primal_objective(WMDER_IPP, ipp, model_data, delta_t, y_E, y_C, slacks, y))
         lower_level_dual_obj[1, y] = value(
             lower_dual_objective(
                 WMDER_IPP, ipp, p_star, model_data, customers, der_aggregator, green_developer,
-                cust_year, dera_year, products, y,
+                cust_year, dera_year, products, slacks, y,
             ),
         )
     end
@@ -481,7 +538,7 @@ end
 
 function ipp_cap_save_results(
     WMDER_IPP, ipp, p_star, model_data, delta_t,
-    customers, der_aggregator, green_developer, regulator
+    customers, der_aggregator, green_developer, regulator, bounds_lower,
 )
     cust_year = customers.current_year
     dera_year = der_aggregator.current_year
@@ -524,6 +581,12 @@ function ipp_cap_save_results(
     for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
         ipp.LMP_my(y, z, d, t, :) .= ipp.miu_my(y, z, d, t) / (model_data.omega(d) * delta_t)
     end
+    save_balance_slacks!(ipp.balance_slack_my, WMDER_IPP, model_data, 0)
+    # without a lower-level solve in this call (the bounds reused earlier duals), zeros
+    save_balance_slacks!(
+        ipp.balance_slack_lower_my, isnothing(bounds_lower) ? nothing : bounds_lower.model,
+        model_data, isnothing(bounds_lower) ? 0 : bounds_lower.years.year_shift,
+    )
 
     for y in model_data.index_y,
         p in ipp.index_p,
@@ -716,6 +779,20 @@ function ipp_cap_save_results(
                 for p in ipp.index_p, d in model_data.index_d, t in model_data.index_t
             )
     end
+end
+
+"""
+Save the lost load and curtailment (MWh) in the solved `model` to `param`, for the window's
+years; slacks not in `model` get zero. The model's years are the window's shifted by
+`year_shift` (see `lower_level_years`). With `model = nothing`, all zero.
+"""
+function save_balance_slacks!(param, model, model_data, year_shift)
+    in_model = isnothing(model) ? Set{Symbol}() : Set(s.name for s in model.ext[:balance_slacks])
+    for y in model_data.index_y, name in BALANCE_SLACK_NAMES, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+        model_y = Symbol(Int(model_data.year(y) + year_shift))
+        param(y, name, z, d, t, :) .= name in in_model ? value(model[name][model_y, z, d, t]) : 0.0
+    end
+    return
 end
 
 """
