@@ -86,7 +86,7 @@ Decided in the #79 review (2026-12-14): its own PR, stacked on 2c, before the Ye
 - **Curtailment** removes supply, each source at its own cost and up to what that source injects:
   - green-tech subscription output (default \$20/MWh, above the production tax credits, so IPP generation backs down first);
   - imports, the negative part of `eximport_my` (default \$20/MWh, above the production tax credits);
-  - customer PV, less the share the DER aggregator dispatches (default \$150/MWh, a typical retail price). With `dg_curtailable_from_year` set, only PV adopted from that year on counts, as under a policy requiring new systems to be curtailable.
+  - customer PV, less the share the DER aggregator dispatches (default \$150/MWh, a typical retail price). With `dg_curtailable_from_year` set, only PV adopted in the run from that year on counts (not the input data's existing PV), as under a policy requiring new systems to be curtailable; the aggregator's share of that PV is taken out too.
 
 Each slack has a mode in `MPPDCSettings`:
 - `never`;

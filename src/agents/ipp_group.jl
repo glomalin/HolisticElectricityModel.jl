@@ -65,7 +65,7 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
     curtail_dg::String = "lower_only"
     "Cost (\$/MWh) of curtailing customer PV. The default is a typical retail price: what its owners lose on output they would have used. May be negative, as a credit for curtailing."
     dg_curtailment_cost::Float64 = 150.0
-    "If set, only customer PV adopted in this year or later can be curtailed (as under a policy requiring new systems to be curtailable). If not set, all customer PV can be."
+    "If set, only customer PV adopted in this year or later can be curtailed (as under a policy requiring new systems to be curtailable). That is PV adopted in the run: the input data's existing PV isn't included, whatever the year. If not set, all customer PV can be curtailed."
     dg_curtailable_from_year::Maybe{Int} = nothing
 end
 

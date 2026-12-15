@@ -161,6 +161,29 @@ in_model(slack::BalanceSlack, with_lower_only::Bool) =
     slack.mode == "always" || (with_lower_only && slack.mode == "lower_only")
 
 """
+Customer PV (MW) that can be curtailed in year `y`: all of it or, if `from_year` is set, what
+customers adopted in the run from that year on. Either way, less the part the DER aggregator
+dispatches, which as in `net_customer_load` is a share of the PV with storage, both from the
+aggregator's last solve.
+"""
+function curtailable_customer_pv(from_year, model_data, customers, der_aggregator, y, z, h)
+    dera_year = der_aggregator.current_year
+    if isnothing(from_year)
+        pv = customers.total_der_capacity_my(y, z, h, :BTMPV)
+        pv_with_storage = customers.total_pv_stor_capacity_my(dera_year, z, h, :BTMPV)
+    else
+        adopted(builds, through) = sum(
+            builds(yr, h, z, :BTMPV) for yr in model_data.index_y_fix
+            if from_year <= model_data.year(yr) <= model_data.year(through);
+            init = 0.0,
+        )
+        pv = adopted(customers.x_DG_new_my, y)
+        pv_with_storage = adopted(customers.x_pv_stor_new_my, dera_year)
+    end
+    return pv - der_aggregator.aggregation_level(dera_year, z) * pv_with_storage
+end
+
+"""
 A model's balance slacks, from `settings` (`MPPDCSettings`): the `always` ones and, if
 `with_lower_only`, the `lower_only` ones, for a lower level that is infeasible without them (see
 `solve_lower_level!`). The curtailment limits are the injections in `net_demand`; DG that the DER
@@ -169,22 +192,7 @@ aggregator dispatches isn't in them.
 function balance_slacks(
     settings, ipp, model_data, customers, der_aggregator, green_developer; with_lower_only,
 )
-    dera_year = der_aggregator.current_year
     z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
-    first_year = model_data.year(first(model_data.index_y_fix))
-    from_year = settings.dg_curtailable_from_year
-    # Customer PV that can be curtailed: what customers inject (all of it but what the DER aggregator
-    # dispatches, as in net_customer_load), or the part of that adopted from `from_year` on.
-    function curtailable_pv(y, z, h)
-        injected = customers.total_der_capacity_my(y, z, h, :BTMPV) -
-                   der_aggregator.aggregation_level(dera_year, z) * customers.total_pv_stor_capacity_my(dera_year, z, h, :BTMPV)
-        (isnothing(from_year) || from_year <= first_year) && return injected
-        adopted = sum(
-            (customers.x_DG_new_my(Symbol(yr), h, z, :BTMPV) for yr in from_year:model_data.year(y));
-            init = 0.0,
-        )
-        return min(adopted, injected)
-    end
     slacks = [
         BalanceSlack(:lost_load, settings.lost_load, 1.0, settings.value_of_lost_load, nothing),
         # eximport_my is net export: exports are its positive part, imports its negative part
@@ -208,8 +216,12 @@ function balance_slacks(
             :curtail_dg, settings.curtail_dg, -1.0, settings.dg_curtailment_cost,
             (y, z, d, t) -> max(
                 0.0,
-                sum(customers.rho_DG(h, :BTMPV, z, d, t) * curtailable_pv(y, z, h) for h in z_to_h_dict[z]; init = 0.0) *
-                (1 + ipp.loss_dist),
+                (1 + ipp.loss_dist) * sum(
+                    customers.rho_DG(h, :BTMPV, z, d, t) * curtailable_customer_pv(
+                        settings.dg_curtailable_from_year, model_data, customers, der_aggregator, y, z, h,
+                    ) for h in z_to_h_dict[z];
+                    init = 0.0,
+                ),
             ),
         ),
     ]

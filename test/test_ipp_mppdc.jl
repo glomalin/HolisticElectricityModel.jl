@@ -68,6 +68,8 @@ function one_zone_in_2022()
         rho_DG = (h, m, z, d, t) -> m == :BTMPV ? 0.5 : 0.0,
         # existing PV goes from 20 to 32 MW in 2022; 6 MW were adopted in 2020 and 10 MW in 2021
         x_DG_new_my = (y, h, z, m) -> Dict(2020 => 6.0, 2021 => 10.0, 2022 => 0.0)[year(y)],
+        # 2 of 2020's 6 MW and 4 of 2021's 10 MW came with storage
+        x_pv_stor_new_my = (y, h, z, m) -> Dict(2020 => 2.0, 2021 => 4.0, 2022 => NaN)[year(y)],
         total_der_capacity_my = (y, z, h, m) -> Dict(2020 => 26.0, 2021 => 36.0, 2022 => 48.0)[year(y)],
         total_pv_stor_capacity_my = (y, z, h, m) -> year(y) == 2021 ? 8.0 : 9.0,
     )
@@ -104,8 +106,10 @@ end
     @test limits(:curtail_imports) == [0, 3]
     @test limits(:curtail_green_tech) ≈ fill(0.4 * 100, 2)
     @test limits(:curtail_dg) ≈ fill(0.5 * (48 - 0.25 * 8) * 1.1, 2)
-    # only the PV adopted since 2021
-    @test limits(:curtail_dg; dg_curtailable_from_year = 2021) ≈ fill(0.5 * 10 * 1.1, 2)
+    # only PV adopted from a given year on, also less what the aggregator dispatches
+    @test limits(:curtail_dg; dg_curtailable_from_year = 2021) ≈ fill(0.5 * (10 - 0.25 * 4) * 1.1, 2)
+    @test limits(:curtail_dg; dg_curtailable_from_year = 2000) ≈ fill(0.5 * (16 - 0.25 * 6) * 1.1, 2)
+    @test limits(:curtail_dg; dg_curtailable_from_year = 2022) == [0, 0]
 
     # lost load and undelivered exports add supply; curtailment removes it
     @test Dict(s.name => s.sign for s in slacks(true)) == Dict(
