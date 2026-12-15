@@ -158,6 +158,9 @@ options, and the agents. `mppdc` are `MPPDCSettings`.
 function small_wm_case(; mppdc...)
     input_dir = write_small_wm_case(mktempdir())
     highs = optimizer_with_attributes(HiGHS.Optimizer, "output_flag" => false)
+    highs_retry = optimizer_with_attributes(
+        HiGHS.Optimizer, "output_flag" => false, "primal_feasibility_tolerance" => HEM.LOWER_RETRY_FEASIBILITY_TOL,
+    )
     # HiGHS can't solve the upper level, a badly scaled QP
     ipopt = optimizer_with_attributes(Ipopt.Optimizer, "print_level" => 0, "sb" => "yes")
     hem_opts = HEMOptions(WM(), DERAdoption(), NullUseCase(), DERAggregation())
@@ -166,7 +169,7 @@ function small_wm_case(; mppdc...)
         Dict(
             "solve_agent_problem_ipp_mppdc" => ipopt,
             "solve_agent_problem_ipp_mppdc_mccormic_lower" => highs,
-            "solve_agent_problem_ipp_mppdc_mccormic_lower_presolve" => highs,
+            "solve_agent_problem_ipp_mppdc_mccormic_lower_presolve" => highs_retry,
         );
         mppdc = MPPDCSettings(; mppdc...),
     )

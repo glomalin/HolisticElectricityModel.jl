@@ -131,8 +131,10 @@ end
     @test lower_dual_objective(case, lower) ≈ objective_value(lower)
 end
 
-@testset "a full run solves every year" begin
-    case = small_wm_case()
+@testset "a full run solves every year, without shortage prices" begin
+    # After 2021's retirements, the first lower levels of 2022 and 2023 are short of capacity. The
+    # gaps that follow are under 10%, so only those bounds make the iteration go on.
+    case = small_wm_case(; preferred_duality_gap = 0.1)
     logger = global_logger()
     output_dir = try
         run_hem(
@@ -146,7 +148,10 @@ end
     @test info["status"] == "complete"
     @test info["last_completed_year"] == 2023
     # the customers and the DER aggregator do something, so the IPP sees their decisions
-    total(file, column) = sum(HEM.CSV.File(joinpath(output_dir, file))[column])
-    @test total("x_DG.csv", :Capacity_MW) > 0
-    @test total("dera_aggregation_perc.csv", :aggregation_perc) > 0
+    saved(file, column) = HEM.CSV.File(joinpath(output_dir, file))[column]
+    @test sum(saved("x_DG.csv", :Capacity_MW)) > 0
+    @test sum(saved("dera_aggregation_perc.csv", :aggregation_perc)) > 0
+    # the costliest generation is $35/MWh; undelivered exports cost $1,000 and lost load $10,000
+    @test occursin("Solving it again with the lower_only slacks", read(joinpath(output_dir, "run_hem.log"), String))
+    @test maximum(saved("LMP.csv", :MarginalCost)) < 100
 end
