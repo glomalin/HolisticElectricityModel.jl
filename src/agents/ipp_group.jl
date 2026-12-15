@@ -133,7 +133,7 @@ abstract type AbstractIPPGroup <: AgentGroup end
 
 mutable struct IPPGroup <: AbstractIPPGroup
     id::String
-    "First year of the window this IPP last finished an upper-level solve for (set in `ipp_calc_duality_gap`; the run's first year until then). Other agents read the IPP's results for this year. In a new window's first lower-level solve it is still the previous window's year, so that solve is built for the previous year (see `get_index_y`)."
+    "First year of the window this IPP last finished an upper-level solve for (set in `ipp_calc_duality_gap`; the run's first year until then). Other agents read the IPP's results for this year. In a new window's first lower-level solve it is still the previous window's year, so that solve is built for the previous year (see `lower_level_years`)."
     current_year::Symbol
 
     # Sets
