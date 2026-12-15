@@ -63,8 +63,11 @@ function solve_agent_problem_ipp_cap(
         lower_years = nothing
         if !skip_lower
             lower_years = lower_level_years(ipp, model_data, window_length, customers, der_aggregator)
+            lower_slacks = lower_level_balance_slacks(
+                settings, ipp, model_data, customers, der_aggregator, green_developer, lower_years,
+            )
             MPPDCMER_lower, lower_solver = solve_lower_level!(
-                jump_model, ipp, ipp_opts, model_data, delta_t, lower_years,
+                jump_model, ipp, ipp_opts, model_data, delta_t, lower_years, lower_slacks,
                 customers, der_aggregator, green_developer,
             )
             log_balance_slack_use(MPPDCMER_lower, model_data, delta_t, "Lower level")
@@ -72,9 +75,9 @@ function solve_agent_problem_ipp_cap(
                 @warn "Lower-level problem for $(p_star) in $(iteration_year) terminated as " *
                       "$(termination_status(MPPDCMER_lower)) with both solver settings " *
                       "(primal status $(primal_status(MPPDCMER_lower)))."
-                # The lower level dispatches fixed capacities with no unserved-energy slack,
-                # so an IIS here can show a capacity shortfall. Computing an IIS can be slow,
-                # so only the first failure for this IPP and year is reported.
+                # The lower level dispatches fixed capacities, so with lost load or curtailment
+                # turned off an IIS here can show a capacity shortfall or surplus. Computing an
+                # IIS can be slow, so only the first failure for this IPP and year is reported.
                 if !lower_level_conflict_reported &&
                    termination_status(MPPDCMER_lower) in (INFEASIBLE, INFEASIBLE_OR_UNBOUNDED)
                     lower_level_conflict_reported = true
@@ -87,7 +90,7 @@ function solve_agent_problem_ipp_cap(
             end
             if settings.check_lower_dual
                 check_lower_level_dual(
-                    MPPDCMER_lower, lower_solver, ipp, ipp_opts, model_data, delta_t, lower_years,
+                    MPPDCMER_lower, lower_solver, ipp, ipp_opts, model_data, delta_t, lower_years, lower_slacks,
                     customers, der_aggregator, green_developer,
                 )
             end
@@ -107,8 +110,11 @@ function solve_agent_problem_ipp_cap(
             bound_size = bound_size, skip_lower = skip_lower,
         )
 
+        upper_slacks = upper_level_balance_slacks(
+            settings, ipp, model_data, customers, der_aggregator, green_developer,
+        )
         WMDER_IPP = ipp_cap_upper(
-            mcbnds, ipp, ipp_opts, p_star, model_data, delta_t,
+            mcbnds, upper_slacks, ipp, ipp_opts, p_star, model_data, delta_t,
             regulator, customers, der_aggregator, green_developer;
             max_build = settings.max_build,
         )
@@ -191,12 +197,12 @@ again with the presolve solver settings. The model is added to `jump_model`.
 Returns the model and the solver settings of its last solve.
 """
 function solve_lower_level!(
-    jump_model, ipp, ipp_opts, model_data, delta_t, years,
+    jump_model, ipp, ipp_opts, model_data, delta_t, years, slacks,
     customers, der_aggregator, green_developer,
 )
     function build_and_solve(solver)
         lower = ipp_cap_lower(
-            ipp, ipp_opts, model_data, delta_t, years,
+            ipp, ipp_opts, model_data, delta_t, years, slacks,
             customers, der_aggregator, green_developer, solver
         )
         return optimize_mppdc_model!(
@@ -334,11 +340,11 @@ repeat, doesn't match the lower level. Warns if the relative difference is above
 `LOWER_DUAL_CHECK_TOL` or either problem didn't solve.
 """
 function check_lower_level_dual(
-    lower, solver, ipp, ipp_opts, model_data, delta_t, years,
+    lower, solver, ipp, ipp_opts, model_data, delta_t, years, slacks,
     customers, der_aggregator, green_developer,
 )
     lower_dual = ipp_cap_lower_dual(
-        ipp, ipp_opts, model_data, delta_t, years,
+        ipp, ipp_opts, model_data, delta_t, years, slacks,
         customers, der_aggregator, green_developer, solver
     )
     optimize_mppdc_model!(

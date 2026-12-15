@@ -175,6 +175,26 @@ function balance_slacks(
 end
 
 """
+The lower level's balance slacks (see `balance_slacks`), for the lower level and its
+hand-written dual, built for `years` (see `lower_level_years`).
+"""
+lower_level_balance_slacks(settings, ipp, model_data, customers, der_aggregator, green_developer, years) =
+    balance_slacks(
+        settings, :lower, ipp, model_data, customers, der_aggregator, green_developer, years;
+        der_capacity = (y, z, h, m) -> customers.total_der_capacity_my_delay_update(y, z, h, m), dg_year = y -> y,
+    )
+
+"The upper level's balance slacks (see `balance_slacks`), for the customers' and DER aggregator's current years."
+function upper_level_balance_slacks(settings, ipp, model_data, customers, der_aggregator, green_developer)
+    cust_year = customers.current_year
+    dera_year = der_aggregator.current_year
+    return balance_slacks(
+        settings, :upper, ipp, model_data, customers, der_aggregator, green_developer, (; cust_year, dera_year);
+        der_capacity = (y, z, h, m) -> customers.total_der_capacity_my(cust_year, z, h, m), dg_year = y -> cust_year,
+    )
+end
+
+"""
 Add the balance slacks' variables for `years` to `model`, and the limits on curtailment
 (`Eq_primal_feasible_<name>_limit<name_suffix>`, `limit - curtailment >= 0`). Returns each
 slack's contribution to the supply-demand balance in `(y, z, d, t)`.
@@ -294,10 +314,11 @@ function lower_level_years(ipp, model_data, window_length, customers, der_aggreg
 end
 
 """
-Lower level optimization results are used to set variable bounds for McCormick-envelope Relaxation
+The lower level for `years` (see `lower_level_years`), with the balance `slacks` (see
+`lower_level_balance_slacks`). Its duals set the bounds of the McCormick-envelope relaxation.
 """
 function ipp_cap_lower(
-    ipp, ipp_opts, model_data, delta_t, years,
+    ipp, ipp_opts, model_data, delta_t, years, slacks,
     customers, der_aggregator, green_developer, solver
 )
     MPPDCMER_lower = get_new_jump_model(solver)
@@ -344,7 +365,6 @@ function ipp_cap_lower(
     # Constraints
     vars = (; y_E, y_C, flow, charge_E, discharge_E, energy_E, charge_C, discharge_C, energy_C)
     dispatch_limits = lower_level_dispatch_limits(ipp, model_data)
-    slacks = lower_level_balance_slacks(ipp_opts.mppdc, ipp, model_data, customers, der_aggregator, green_developer, years)
     MPPDCMER_lower.ext[:balance_slacks] = slacks
     add_dispatch_constraints!(
         MPPDCMER_lower, ipp, model_data, index_y, vars, dispatch_limits,
@@ -362,22 +382,13 @@ function ipp_cap_lower(
 end
 
 """
-The lower level's balance slacks (see `balance_slacks`), for the lower level and its
-hand-written dual, built for `years` (see `lower_level_years`).
-"""
-lower_level_balance_slacks(settings, ipp, model_data, customers, der_aggregator, green_developer, years) =
-    balance_slacks(
-        settings, :lower, ipp, model_data, customers, der_aggregator, green_developer, years;
-        der_capacity = (y, z, h, m) -> customers.total_der_capacity_my_delay_update(y, z, h, m), dg_year = y -> y,
-    )
-
-"""
 The lower level's primal objective in year `y`: the cost of every IPP's dispatch `y_E` and `y_C`,
-net of production tax credits, plus the cost of the balance `slacks` (see `BalanceSlack`). The lower level minimizes it; the upper level's strong-duality
-constraint and `ipp_calc_duality_gap` use it with the upper level's copies of `y_E` and `y_C`.
+net of production tax credits, plus the cost of the balance `slacks` (see `BalanceSlack`). The
+lower level minimizes it; the upper level's strong-duality constraint and `ipp_calc_duality_gap`
+use it with the upper level's copies of `y_E` and `y_C`.
 """
 function lower_primal_objective(model, ipp, model_data, delta_t, y_E, y_C, slacks, y)
-    objective = @expression(
+    return @expression(
         model,
         sum(
             model_data.omega(d) * delta_t *
@@ -388,10 +399,9 @@ function lower_primal_objective(model, ipp, model_data, delta_t, y_E, y_C, slack
             model_data.omega(d) * delta_t *
             ((ipp.v_C_my(y, p, k, z, d, t) - ipp.PTC_new_my(y, k)) * y_C[y, p, k, z, d, t]) for
             d in model_data.index_d, t in model_data.index_t, z in model_data.index_z, k in ipp.index_k_new, p in ipp.index_p
-        )
+        ) +
+        balance_slack_cost(model, slacks, model_data, delta_t, y)
     )
-    isempty(slacks) || add_to_expression!(objective, balance_slack_cost(model, slacks, model_data, delta_t, y))
-    return objective
 end
 
 # IPP p's capacity in year y as the lower level counts it: existing capacity less every planned
@@ -492,7 +502,7 @@ function add_dispatch_constraints!(
     model[name("supplydemandbalance")] = @constraint(
         model,
         [y in years, z in index_z, d in index_d, t in index_t],
-        (isempty(slacks) ? supply_demand_balance(y, z, d, t) : supply_demand_balance(y, z, d, t) + slack_supply(y, z, d, t)) == 0,
+        supply_demand_balance(y, z, d, t) + slack_supply(y, z, d, t) == 0,
         base_name = string(name("supplydemandbalance")),
     )
     model[name("gen_max_E")] = @constraint(
@@ -614,11 +624,11 @@ end
 """
 The dual of the lower-level problem, written out by hand. It is not part of the MPPDC iteration:
 it is solved only with `mppdc.check_lower_dual`, to check that its objective equals the lower
-level's (see `check_lower_level_dual`). That checks the same dual algebra as the upper level's
-dual-feasibility constraints.
+level's (see `check_lower_level_dual`), so it takes the same `years` and `slacks` as that lower
+level. That checks the same dual algebra as the upper level's dual-feasibility constraints.
 """
 function ipp_cap_lower_dual(
-    ipp, ipp_opts, model_data, delta_t, years,
+    ipp, ipp_opts, model_data, delta_t, years, slacks,
     customers, der_aggregator, green_developer, solver
 )
     MPPDCMER_lower_dual = get_new_jump_model(solver)
@@ -702,6 +712,9 @@ function ipp_cap_lower_dual(
         MPPDCMER_lower_dual,
         kappa_C_lower[index_y, ipp.index_p, ipp.index_stor_new, model_data.index_z, model_data.index_d, model_data.index_t] >= 0
     )
+
+    # the balance slacks' duals and dual-feasibility constraints
+    add_balance_slack_duals!(MPPDCMER_lower_dual, slacks, index_y, model_data, delta_t, miu_lower; name_suffix = "_lower")
 
     z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
 
@@ -822,15 +835,9 @@ function ipp_cap_lower_dual(
             sum(pi_C_discharge_lower[y, p, s, z, d, model_data.index_t.elements[1]] * ipp.initial_energy_new_my(y, p, s, z, d)
                 for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d) + 
             sum(pi_C_charge_lower[y, p, s, z, d, model_data.index_t.elements[1]] * ipp.initial_energy_new_my(y, p, s, z, d)
-                for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d)
+                for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d) +
+            balance_slack_dual_objective(MPPDCMER_lower_dual, slacks, model_data, y; name_suffix = "_lower")
             for y in index_y
-        )
-    end
-    slacks = lower_level_balance_slacks(ipp_opts.mppdc, ipp, model_data, customers, der_aggregator, green_developer, years)
-    add_balance_slack_duals!(MPPDCMER_lower_dual, slacks, index_y, model_data, delta_t, miu_lower; name_suffix = "_lower")
-    if !isempty(slacks)
-        objective_function_lower_dual += sum(
-            balance_slack_dual_objective(MPPDCMER_lower_dual, slacks, model_data, y; name_suffix = "_lower") for y in index_y
         )
     end
     @objective(MPPDCMER_lower_dual, Max, objective_function_lower_dual)
@@ -980,10 +987,11 @@ end
 The upper-level (MPPDC) WMDER_IPP for IPP `p_star`: its capacity decisions, the lower level's primal
 and dual constraints with strong duality, McCormick envelopes for the bilinear dual × capacity
 terms, and the capacity-market and RPS constraints. `mcbnds` holds the dual windows from the
-last lower-level solve, by McCormick term.
+last lower-level solve, by McCormick term; `slacks` are the balance slacks (see
+`upper_level_balance_slacks`).
 """
 function ipp_cap_upper(
-    mcbnds, ipp, ipp_opts, p_star, model_data, delta_t,
+    mcbnds, slacks, ipp, ipp_opts, p_star, model_data, delta_t,
     regulator, customers, der_aggregator, green_developer;
     max_build=500.0, constraint_scaling = 1.0
 )
@@ -995,10 +1003,6 @@ function ipp_cap_upper(
     capacity_bounds = cumulative_capacity_bounds(ipp, p_star, model_data, max_build)
     add_upper_variables!(WMDER_IPP, ipp, p_star, model_data, capacity_bounds)
     set_upper_parameters!(ipp, model_data, regulator, customers, der_aggregator, cust_year, dera_year)
-    slacks = balance_slacks(
-        ipp_opts.mppdc, :upper, ipp, model_data, customers, der_aggregator, green_developer, (; cust_year, dera_year);
-        der_capacity = (y, z, h, m) -> customers.total_der_capacity_my(cust_year, z, h, m), dg_year = y -> cust_year,
-    )
     WMDER_IPP.ext[:balance_slacks] = slacks
     add_retirement_limits!(WMDER_IPP, ipp, model_data)
     add_dual_feasibility!(WMDER_IPP, ipp, model_data, delta_t)
@@ -1578,7 +1582,7 @@ function upper_objective(WMDER_IPP, ipp, p_star, model_data, delta_t, customers,
                     init = 0.0,
                 ) +
                 # the balance slacks' limits, like the other IPPs' capacity limits above
-                (isempty(slacks) ? 0.0 : balance_slack_dual_objective(WMDER_IPP, slacks, model_data, y)) -
+                balance_slack_dual_objective(WMDER_IPP, slacks, model_data, y) -
                 # part of the item below is from revenue linearization (the part without p_star), part is from cost of p_star
                 (
                     sum(
@@ -1592,7 +1596,7 @@ function upper_objective(WMDER_IPP, ipp, p_star, model_data, delta_t, customers,
                         d in model_data.index_d, t in model_data.index_t, z in model_data.index_z, k in ipp.index_k_new, p in ipp.index_p
                     ) +
                     # the balance slacks' cost, like the dispatch costs above
-                    (isempty(slacks) ? 0.0 : balance_slack_cost(WMDER_IPP, slacks, model_data, delta_t, y))
+                    balance_slack_cost(WMDER_IPP, slacks, model_data, delta_t, y)
                 )
             )
             for y in model_data.index_y
@@ -1881,7 +1885,7 @@ function lower_dual_objective(
         theta_C_discharge, theta_C_charge, pi_C_discharge, pi_C_charge, kappa_C,
     ) = registered(model)
     z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
-    objective = @expression(
+    return @expression(
         model,
         sum(
             miu[y, z, d, t] * (
@@ -2056,10 +2060,9 @@ function lower_dual_objective(
         sum(pi_C_discharge[y, p, s, z, d, model_data.index_t.elements[1]] * ipp.initial_energy_new_my(y, p, s, z, d)
             for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d) + 
         sum(pi_C_charge[y, p, s, z, d, model_data.index_t.elements[1]] * ipp.initial_energy_new_my(y, p, s, z, d)
-            for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d)
+            for p in ipp.index_p, s in ipp.index_stor_new, z in model_data.index_z, d in model_data.index_d) +
+        balance_slack_dual_objective(model, slacks, model_data, y)
     )
-    isempty(slacks) && return objective
-    return objective + balance_slack_dual_objective(model, slacks, model_data, y)
 end
 
 "Products of a McCormick term's dual and p_star's capacity, as the variables that relax them."
