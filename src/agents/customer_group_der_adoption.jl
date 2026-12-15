@@ -240,6 +240,7 @@ function choose_der_builds!(
         )
     end
 
+    # chooses a configuration and records its builds (record_der_builds!, in the adopt_* functions)
     for (z, h) in model_data.index_z_h_map
         select_der_config!(customers, customer_opts, NetProfit_pv_stor, NetProfit_PV_only, model_data, reg_year, z, h)
     end
