@@ -55,11 +55,11 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
     export_curtailment_cost::Float64 = 1000.0
     "When green-technology subscription output can be curtailed: `never`, `lower_only` or `always` (see `lost_load`)."
     curtail_green_tech::String = "always"
-    "Cost (\$/MWh) of curtailing green-technology subscription output. May be negative, as a credit for curtailing."
-    green_tech_curtailment_cost::Float64 = 0.0
+    "Cost (\$/MWh) of curtailing green-technology subscription output. The default is above the production tax credits (up to about \$16/MWh), so IPP generation backs down first; at 0 it ties with generation whose variable cost is 0, such as nuclear. May be negative, as a credit for curtailing."
+    green_tech_curtailment_cost::Float64 = 20.0
     "When fixed imports (the negative part of net exports) can be curtailed: `never`, `lower_only` or `always` (see `lost_load`)."
     curtail_imports::String = "lower_only"
-    "Cost (\$/MWh) of curtailing imports. The default is above the production tax credits (about \$12/MWh), so imports aren't curtailed to make room for generation that earns them. May be negative, as a credit for curtailing."
+    "Cost (\$/MWh) of curtailing imports. The default is above the production tax credits (up to about \$16/MWh), so imports aren't curtailed to make room for generation that earns them. May be negative, as a credit for curtailing."
     import_curtailment_cost::Float64 = 20.0
     "When customer PV can be curtailed: `never`, `lower_only` or `always` (see `lost_load`). PV that the DER aggregator dispatches is not included."
     curtail_dg::String = "lower_only"

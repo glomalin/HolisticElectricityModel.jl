@@ -97,7 +97,7 @@ IPPGroup:
   #   curtail_exports: "lower_only"
   #   export_curtailment_cost: 1000.0
   #   curtail_green_tech: "always"
-  #   green_tech_curtailment_cost: 0.0
+  #   green_tech_curtailment_cost: 20.0
   #   curtail_imports: "lower_only"
   #   import_curtailment_cost: 20.0
   #   curtail_dg: "lower_only"

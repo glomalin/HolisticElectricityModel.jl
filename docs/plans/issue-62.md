@@ -71,7 +71,7 @@ Decided in the #79 review (2026-12-14): its own PR, stacked on 2c, before the Ye
 - **Lost load** adds supply, at `value_of_lost_load` (default \$10,000/MWh).
 - **Undelivered exports** add supply too, up to the positive part of `eximport_my`, at `export_curtailment_cost` (default \$1,000/MWh): below VOLL, so exports go before native load, and above generators' variable costs, so they aren't dropped to save fuel. There's no export price in the data, so the default is a convention.
 - **Curtailment** removes supply, each source at its own cost and up to what that source injects:
-  - green-tech subscription output (default \$0/MWh);
+  - green-tech subscription output (default \$20/MWh, above the production tax credits, so IPP generation backs down first);
   - imports, the negative part of `eximport_my` (default \$20/MWh, above the production tax credits);
   - customer PV, less the share the DER aggregator dispatches (default \$150/MWh, a typical retail price). With `dg_curtailable_from_year` set, only PV adopted from that year on counts, as under a policy requiring new systems to be curtailable.
 
@@ -88,6 +88,13 @@ Defaults: green-tech curtailment `always`; lost load, undelivered exports, and i
 
 So the lower level is now solved without them first, and with them only if it's infeasible (`solve_with_fallback`).
 
+Integration runs of d3f7f1e, which has that fallback, against ee7f324. Green-tech curtailment still cost \$0:
+- **BA-level WM and VIU (job 20374689).** VIU is identical. WM's LMPs match, builds differ by at most 0.025 MW, and no slack is used.
+- **WM with supply choice (job 20374692).** Same number of iterations and nearly the same gaps; 2023 revenue requirement -0.04%. Green-tech curtailment was 277 GWh in 2023 (about 6% of subscriptions), and nuclear output rose by almost as much. Both cost \$0, so the split was arbitrary. Hence the \$20/MWh default.
+- **Supply choice with every slack `always` (job 20374749).** Against the default modes, the 2023 revenue requirement is 20% higher and new builds are 2,939 MW instead of 846 MW. The IPP retires about 1,330 MW of gas-cc in p131 over 2022-2023, and undelivered exports then set LMPs of about \$1,071 in four 2023 time slots. That supports `lower_only` for exports. Why it also builds more wind and PV isn't explained; the gaps are larger too (up to 4.9%).
+
+Neither default-settings run needed the fallback, so only the LP checks below have exercised it.
+
 The slacks are a table (`BalanceSlack`), like the McCormick terms. In the upper level they add:
 - the lower level's primal rows (in the shared dispatch builder);
 - dual-feasibility rows (`cost − sign·miu + nu ≥ 0`);
@@ -99,7 +106,7 @@ The limits are data, so there are no new McCormick terms. Each solve logs the lo
 - `lost_load_curtailment_lower.csv`, from the lower-level solve whose duals set that solution's McCormick bounds, moved to the window's years. For `lower_only` slacks this is the only record, since the upper level has none, and it is zero unless that lower level needed them.
 
 Later, to consider:
-- **Green-tech curtailment cost.** For now it's a flat setting (default 0). The green-developer PPA price (`ppa_my`) doesn't fit: it levelizes sunk CapEx and FOM over subscribed MWh, is indexed by year and customer type rather than technology, and is set only for each year's new vintage. A consistent alternative is what the model already implies for the same technologies when the IPP owns them: curtailing gives up `PTC_new − v_C` per MWh (about the PTC for wind; possibly negative for biopower, which saves fuel). That needs green curtailment per technology, `(y, j, z, d, t)`, and perhaps a floor at 0 (#80 discussion).
+- **Green-tech curtailment cost.** For now it's a flat setting (default \$20/MWh). The green-developer PPA price (`ppa_my`) doesn't fit: it levelizes sunk CapEx and FOM over subscribed MWh, is indexed by year and customer type rather than technology, and is set only for each year's new vintage. A consistent alternative is what the model already implies for the same technologies when the IPP owns them: curtailing gives up `PTC_new − v_C` per MWh (about the PTC for wind; possibly negative for biopower, which saves fuel). That needs green curtailment per technology, `(y, j, z, d, t)`, and perhaps a floor at 0 (#80 discussion).
 - **DG curtailment cost from retail prices.** What an owner loses is the retail price on output they would have used, and the excess-generation rate on the rest. The previous year's retail price could replace the flat default. Not the excess rate alone: under `ExcessMarginalCost` it is the LMP, lowest (even negative) just when there's a surplus, and under `ExcessZero` it is 0. The first year has no previous price, only the regulator's \$10/MWh placeholder, which is below the production tax credits: raise it or make it configurable. Do this with the curtailment changes to the other agents (below), after the Years PR settles which year is the previous one (#80 discussion).
 - **Curtailment in the other agents.** The regulator's rates and DG compensation, customers' DER adoption and supply choice, and the green developer's PPA price all assume DG and green-tech output is fully delivered. Curtailment in the saved (upper-level) solution should feed back to them: less PV output for bills and adoption, less green output for subscriptions. With the defaults only green-tech curtailment can be in that solution (DG curtailment is `lower_only`); `lost_load_curtailment.csv` shows whether it is. It's a separate follow-up after the Years PR, not part of it: the Years PR is about what the IPP reads, while this is what other agents read from it, with its own design questions (who bears curtailment, whether it's compensated).
 
