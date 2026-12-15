@@ -31,7 +31,7 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
 @option struct MPPDCSettings <: Options
     "Maximum number of lower- and upper-level solves per IPP per year."
     max_iter::Int = 10
-    "The iteration stops once the duality gap is at or below this."
+    "The iteration stops once the duality gap is at or below this, unless the McCormick bounds came from a lower level that needed the `lower_only` slacks."
     preferred_duality_gap::Float64 = 0.05
     "The year's result is accepted if the best duality gap is at or below this, with a warning if the gap is above `preferred_duality_gap`; otherwise the run stops with an error. Must be at least `preferred_duality_gap`."
     acceptable_duality_gap::Float64 = 0.2

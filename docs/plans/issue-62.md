@@ -17,8 +17,8 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | 1. Fix the failure path, add diagnostics and MPPDC settings | #68 | merged |
 | Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
 | 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75, 2b: #78, 2c: #79 | 2a merged (integration check identical, job 20294776); 2b merged (integration check: same path, slightly different solutions, accepted; job 20298253); 2c merged (integration check identical, job 20358803) |
-| Lost load and curtailment in the dispatch both levels share | #80, in review | before the Years PR; changes results, so its own PR (step 3, item 2, moved earlier; see "Lost load and curtailment" below) |
-| Build both levels from the same years and data | in progress, stacked on #80 | changes results from the second year on (see "Years" below) |
+| Lost load and curtailment in the dispatch both levels share | #80, merged | before the Years PR; changes results, so its own PR (step 3, item 2, moved earlier; see "Lost load and curtailment" below) |
+| Build both levels from the same years and data | #81, in review | changes results from the second year on (see "Years" below) |
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
@@ -77,6 +77,11 @@ What changes:
 - `set_der_capacity_years!` is gone: with one year in use, it only rewrote values the customers and the aggregator had already set. So are the delayed copies of DG capacity (`total_*_delay_update`).
 - Both levels count capacity with `planned_capacity_*`. The lower level's own sums differed only in not capping past retirements at existing capacity.
 - `record_der_builds!` counts a year's DG adoption once. Before, each equilibrium iteration added it again to the cumulative totals, which affected VIU and WM, but only with `max_iterations > 1`.
+
+**Bounds from a lower level short of capacity.** With the years aligned, a year's first lower level has that year's load and the fleet left by the IPP's earlier retirements, so it can be short and need the `lower_only` slacks. Their costs then set its prices, and the McCormick bounds keep the upper level's prices near them although it has no shortage. In the integration run of 040f8a4 (job 20377782), undelivered exports in two 2022 time slots gave LMPs of up to \$1,282 and about \$144 million of extra revenue. So:
+- the iteration doesn't stop on a result with such bounds, whatever its gap; it solves the lower level again with the IPP's new plan, which has enough capacity;
+- a result without such bounds, if its gap is acceptable, replaces one with them, even if its gap is larger;
+- the lower level's retry solve has a feasibility tolerance of 1e-4, since the new plan can be short by rounding (about 2e-6 MW in the small WM test case), which would bring the slacks back.
 
 ### Lost load and curtailment
 

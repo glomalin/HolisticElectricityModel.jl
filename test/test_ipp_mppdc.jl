@@ -273,11 +273,26 @@ end
     @test countlines(path) == n > 100
 end
 
+@testset "is_better_result" begin
+    normal(gap) = (; gap, used_fallback = false)
+    fallback(gap) = (; gap, used_fallback = true)
+    better(new, saved) = HEM.is_better_result(new, saved, 0.2)
+
+    # the smaller gap wins
+    @test better(normal(0.03), normal(0.04)) && !better(normal(0.04), normal(0.03))
+    @test better(fallback(0.03), fallback(0.04)) && !better(fallback(0.04), fallback(0.03))
+    # but not over a result whose lower level didn't need the lower_only slacks...
+    @test better(normal(0.1), fallback(0.03)) && !better(fallback(0.03), normal(0.1))
+    # ...unless that one's gap isn't acceptable (100 is the value before any result)
+    @test !better(normal(0.3), fallback(0.03)) && better(fallback(0.03), normal(0.3))
+    @test better(fallback(0.3), normal(100.0))
+end
+
 @testset "check_mppdc_result" begin
     settings = MPPDCSettings()
     out_dir = mktempdir()
-    check(model, gap, ever_solved) =
-        HEM.check_mppdc_result(model, gap, ever_solved, settings, :ipp1, Symbol("2025"), out_dir)
+    check(model, gap, ever_solved; used_fallback = false) =
+        HEM.check_mppdc_result(model, (; gap, used_fallback), ever_solved, settings, :ipp1, Symbol("2025"), out_dir)
 
     optimal = model_with_status(MOI.OPTIMAL)
     infeasible = model_with_status(MOI.INFEASIBLE_OR_UNBOUNDED)
@@ -290,6 +305,10 @@ end
     )
     @test_logs (:info, r"solved") (:warn, r"Keeping the results from the earlier equilibrium iteration") check(
         infeasible, 0.03, false,
+    )
+
+    @test_logs (:info, r"solved") (:warn, r"lower level that needed the lower_only slacks") check(
+        optimal, 0.03, true; used_fallback = true,
     )
 
     # gap too large, last solve optimal: error, no IIS

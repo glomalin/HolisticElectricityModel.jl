@@ -113,7 +113,11 @@ function solve_agent_problem_ipp_cap(
             customers, der_aggregator, green_developer
         )
 
-        if lower_level_duality_gap < ipp.lower_level_duality_gap(reg_year_index)
+        if is_better_result(
+            (gap = lower_level_duality_gap, used_fallback = used_fallback_slacks(bounds_lower)),
+            saved_result(ipp, settings, model_data),
+            acceptable_duality_gap,
+        )
             ipp.lower_level_duality_gap(reg_year_index, :) .= lower_level_duality_gap
 
             ipp_cap_save_results(
@@ -122,19 +126,22 @@ function solve_agent_problem_ipp_cap(
             )
         end
 
-        if ipp.lower_level_duality_gap(reg_year_index) > preferred_duality_gap
-            # tighten the bound
+        saved = saved_result(ipp, settings, model_data)
+        saved.gap <= preferred_duality_gap && !saved.used_fallback && break
+        # Solve the lower level again, with the saved plan's capacity, for better McCormick bounds
+        skip_lower = false
+        if saved.gap > preferred_duality_gap || lower_level_duality_gap > preferred_duality_gap
             bound_size = bound_size * bound_adjust
-            @info("Duality gap $(ipp.lower_level_duality_gap(reg_year_index)) is greater than $(preferred_duality_gap). "*
+            @info("Duality gap $(max(saved.gap, lower_level_duality_gap)) is greater than $(preferred_duality_gap). " *
                   "Re-running lower level problem and applying McCormick bounds with $(bound_size)")
-            skip_lower = false
         else
-            break
+            @info("The McCormick bounds came from a lower level that needed the lower_only slacks, which set " *
+                  "its prices. Re-running lower level problem with the IPP's new plan.")
         end
     end
 
     check_mppdc_result(
-        WMDER_IPP, ipp.lower_level_duality_gap(reg_year_index), upper_level_ever_solved,
+        WMDER_IPP, saved_result(ipp, settings, model_data), upper_level_ever_solved,
         settings, p_star, iteration_year, export_file_path,
     )
 
@@ -142,6 +149,41 @@ function solve_agent_problem_ipp_cap(
         (x_R_before, ipp.x_R_my),
         (x_C_before, ipp.x_C_my),
     ])
+end
+
+"""
+Whether `lower`, the lower-level model the McCormick bounds came from, needed the `lower_only` slacks.
+`nothing` if no lower level solved in this call; the bounds then reuse earlier duals.
+"""
+used_fallback_slacks(lower) = any(s.mode == "lower_only" for s in lower.ext[:balance_slacks])
+used_fallback_slacks(::Nothing) = false
+
+"""
+The result saved in `ipp` for the window, as `(; gap, used_fallback)`: its lower-level duality gap,
+and whether its McCormick bounds came from a lower level that used the `lower_only` slacks. It may
+be from an earlier equilibrium iteration. Before any is saved, the gap is the initial value, 100.
+"""
+function saved_result(ipp, settings, model_data)
+    used_fallback = any(
+        getfield(settings, name) == "lower_only" && ipp.balance_slack_lower_my(y, name, z, d, t) > 0
+        for y in model_data.index_y, name in BALANCE_SLACK_NAMES, z in model_data.index_z,
+        d in model_data.index_d, t in model_data.index_t
+    )
+    return (; gap = ipp.lower_level_duality_gap(first(model_data.index_y)), used_fallback)
+end
+
+"""
+Whether the result `new` should replace `saved` (both `(; gap, used_fallback)`): the one with the
+smaller duality gap. But a lower level that needed the `lower_only` slacks has their costs as
+prices, and the McCormick bounds keep the upper level's prices near them, so a result without
+them, if its gap is acceptable, is better than any result with them.
+"""
+function is_better_result(new, saved, acceptable_duality_gap)
+    if new.used_fallback != saved.used_fallback
+        without = new.used_fallback ? saved : new
+        without.gap <= acceptable_duality_gap && return without === new
+    end
+    return new.gap < saved.gap
 end
 
 """
@@ -737,8 +779,7 @@ end
 """
 Decide whether the MPPDC iteration for IPP `p_star` in `iteration_year` ended acceptably.
 
-`best_gap` is the smallest lower-level duality gap recorded for this year. Its solution is the one
-saved in `ipp`, possibly from an earlier equilibrium iteration. `upper_model` is the last upper-level
+`saved` is the saved result (see `saved_result`), possibly from an earlier equilibrium iteration. `upper_model` is the last upper-level
 model solved, and `upper_level_ever_solved` says whether any upper-level solve in this call succeeded.
 
 - Best gap at or below `settings.preferred_duality_gap`: log at info level.
@@ -748,13 +789,14 @@ model solved, and `upper_level_ever_solved` says whether any upper-level solve i
 """
 function check_mppdc_result(
     upper_model,
-    best_gap,
+    saved,
     upper_level_ever_solved::Bool,
     settings::MPPDCSettings,
     p_star,
     iteration_year,
     export_file_path::AbstractString,
 )
+    best_gap = saved.gap
     preferred = settings.preferred_duality_gap
     acceptable = settings.acceptable_duality_gap
     label = "MPPDC problem for IPP $(p_star) in $(iteration_year)"
@@ -767,6 +809,10 @@ function check_mppdc_result(
         else
             @warn "$(label) accepted with duality gap $(best_gap), above preferred $(preferred) " *
                   "but within acceptable $(acceptable)."
+        end
+        if saved.used_fallback
+            @warn "The McCormick bounds of the $(label) came from a lower level that needed the " *
+                  "lower_only slacks, so its prices may reflect their costs."
         end
         if !upper_level_ever_solved
             @warn "The upper level of the $(label) did not solve in any of $(settings.max_iter) " *

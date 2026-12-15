@@ -56,6 +56,9 @@ function _initialize_optimizer_xpress()
     end
 end
 
+"Feasibility tolerance (about MW) of the lower level's second solve, tried when the first isn't optimal."
+const LOWER_RETRY_FEASIBILITY_TOL = 1e-4
+
 function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Xpress})
     ipp_solvers["solve_agent_problem_ipp_mppdc"] = JuMP.optimizer_with_attributes(
         () -> get_optimizer_for_solver(solver_name),
@@ -79,6 +82,7 @@ function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Xpress})
         # "Presolve" => 1,
         # "BarHomogeneous" => 1,
         # "OUTPUTLOG" => 0,
+        "FEASTOL" => LOWER_RETRY_FEASIBILITY_TOL,  # as for Gurobi, below
     )
 end
 
@@ -162,6 +166,9 @@ function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Gurobi})
         () -> get_optimizer_for_solver(solver_name),
         "Presolve" => 1,
         "BarHomogeneous" => 1,
+        # Looser than the upper level's 1e-6, so a lower level isn't infeasible because its capacity,
+        # from an upper-level solution, is short of demand by rounding added up over constraints
+        "FeasibilityTol" => LOWER_RETRY_FEASIBILITY_TOL,
         # "OUTPUTLOG" => 0,
     )
 end
