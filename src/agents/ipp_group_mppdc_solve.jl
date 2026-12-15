@@ -63,21 +63,19 @@ function solve_agent_problem_ipp_cap(
         lower_years = nothing
         if !skip_lower
             lower_years = lower_level_years(ipp, model_data, window_length, customers, der_aggregator)
-            lower_slacks = lower_level_balance_slacks(
-                settings, ipp, model_data, customers, der_aggregator, green_developer, lower_years,
-            )
             MPPDCMER_lower, lower_solver = solve_lower_level!(
-                jump_model, ipp, ipp_opts, model_data, delta_t, lower_years, lower_slacks,
+                jump_model, ipp, ipp_opts, model_data, delta_t, lower_years,
                 customers, der_aggregator, green_developer,
             )
             log_balance_slack_use(MPPDCMER_lower, model_data, delta_t, "Lower level")
             if termination_status(MPPDCMER_lower) != OPTIMAL
                 @warn "Lower-level problem for $(p_star) in $(iteration_year) terminated as " *
-                      "$(termination_status(MPPDCMER_lower)) with both solver settings " *
+                      "$(termination_status(MPPDCMER_lower)) with every solver setting tried " *
                       "(primal status $(primal_status(MPPDCMER_lower)))."
-                # The lower level dispatches fixed capacities, so with lost load or curtailment
-                # turned off an IIS here can show a capacity shortfall or surplus. Computing an
-                # IIS can be slow, so only the first failure for this IPP and year is reported.
+                # The lower level dispatches fixed capacities. It should be feasible with lost load
+                # and curtailment allowed (see solve_lower_level!); where they're set to `never`,
+                # an IIS here can show a capacity shortfall or surplus. Computing an IIS can be
+                # slow, so only the first failure for this IPP and year is reported.
                 if !lower_level_conflict_reported &&
                    termination_status(MPPDCMER_lower) in (INFEASIBLE, INFEASIBLE_OR_UNBOUNDED)
                     lower_level_conflict_reported = true
@@ -90,8 +88,8 @@ function solve_agent_problem_ipp_cap(
             end
             if settings.check_lower_dual
                 check_lower_level_dual(
-                    MPPDCMER_lower, lower_solver, ipp, ipp_opts, model_data, delta_t, lower_years, lower_slacks,
-                    customers, der_aggregator, green_developer,
+                    MPPDCMER_lower, lower_solver, ipp, ipp_opts, model_data, delta_t, lower_years,
+                    MPPDCMER_lower.ext[:balance_slacks], customers, der_aggregator, green_developer,
                 )
             end
         end
@@ -191,37 +189,65 @@ function set_der_capacity_years!(ipp, customers, der_aggregator, model_data, der
 end
 
 """
-Build and solve the lower-level problem. If it doesn't solve to optimality, build and solve it
-again with the presolve solver settings. The model is added to `jump_model`.
+Build and solve the lower-level problem, first without the `lower_only` balance slacks and, if it's
+infeasible, again with them (see `solve_with_fallback`). The model is added to `jump_model`.
 
-Returns the model and the solver settings of its last solve.
+Returns the model and the solver settings of its last solve. The model's slacks are in
+`model.ext[:balance_slacks]`.
 """
 function solve_lower_level!(
-    jump_model, ipp, ipp_opts, model_data, delta_t, years, slacks,
+    jump_model, ipp, ipp_opts, model_data, delta_t, years,
     customers, der_aggregator, green_developer,
 )
-    function build_and_solve(solver)
-        lower = ipp_cap_lower(
+    solvers = [
+        ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower"],
+        ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower_presolve"],
+    ]
+    slacks, fallback_slacks = (
+        lower_level_balance_slacks(
+            ipp_opts.mppdc, ipp, model_data, customers, der_aggregator, green_developer, years; with_lower_only,
+        ) for with_lower_only in (false, true)
+    )
+    lower, solver = solve_with_fallback(solvers, slacks, fallback_slacks) do slacks, solver
+        model = ipp_cap_lower(
             ipp, ipp_opts, model_data, delta_t, years, slacks,
             customers, der_aggregator, green_developer, solver
         )
         return optimize_mppdc_model!(
-            lower, "MPPDC lower level primal",
+            model, "MPPDC lower level primal",
             "optimize! MPPDC McCormic Envelope Relaxation lower level primal",
         )
     end
-
-    solver = ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower"]
-    lower = build_and_solve(solver)
     push!(jump_model, lower)
-    if termination_status(lower) != OPTIMAL
-        @info "Lower-level problem terminated as $(termination_status(lower)). " *
-              "Retrying with the presolve solver settings."
-        solver = ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower_presolve"]
-        lower = build_and_solve(solver)
-        jump_model[end] = lower
-    end
     return lower, solver
+end
+
+"""
+Solve the lower level with `slacks`, and only if it's infeasible solve it with `fallback_slacks`,
+which add the `lower_only` ones. A slack the lower level doesn't need can still set its prices,
+and through them the McCormick bounds, so the `lower_only` slacks stay out of a feasible model.
+
+`build_and_solve(slacks, solver)` returns a solved model. Each set of slacks is tried with each
+of `solvers` (solver settings) until one is optimal. Returns the last model and its solver.
+"""
+function solve_with_fallback(build_and_solve, solvers, slacks, fallback_slacks)
+    function try_solvers(slacks)
+        for (i, solver) in enumerate(solvers)
+            model = build_and_solve(slacks, solver)
+            (termination_status(model) == OPTIMAL || i == length(solvers)) && return model, solver
+            @info "Lower-level problem terminated as $(termination_status(model)). " *
+                  "Retrying with the next solver settings."
+        end
+    end
+
+    model, solver = try_solvers(slacks)
+    added = setdiff([s.name for s in fallback_slacks], [s.name for s in slacks])
+    if termination_status(model) in (INFEASIBLE, INFEASIBLE_OR_UNBOUNDED) && !isempty(added)
+        @warn "Lower-level problem is infeasible ($(termination_status(model))). Solving it again " *
+              "with the lower_only slacks: $(join(added, ", "))."
+        model, solver = try_solvers(fallback_slacks)
+    end
+    return model, solver
 end
 
 """

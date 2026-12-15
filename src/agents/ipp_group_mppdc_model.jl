@@ -101,9 +101,9 @@ undelivered exports, which add supply, or the curtailment of an injection the ba
 takes as fixed, which removes it. IPP generation needs none: its dispatch can already go to zero.
 
 - `name`: the variable's name. The dual of its limit is `nu_<name>`.
-- `mode`: the solves it's in: `"never"`, `"lower_only"` (the lower-level solves that set the
-  McCormick bounds, but not the upper level, so the IPP's decision does without it) or
-  `"always"` (see `MPPDCSettings`).
+- `mode`: the models it's in: `"never"`, `"lower_only"` (a lower level that is infeasible
+  without it, so there are still duals to set the McCormick bounds; never the upper level, so the
+  IPP's decision does without it) or `"always"` (see `MPPDCSettings`).
 - `sign`: +1 if it adds supply, -1 if it removes supply.
 - `cost`: \$/MWh.
 - `limit`: `(y, z, d, t) -> MW` that can be curtailed, or `nothing` for no limit.
@@ -116,21 +116,22 @@ struct BalanceSlack
     limit::Union{Nothing, Function}
 end
 
-"Whether `slack` is in the models of `level`, `:lower` (the lower level and its dual) or `:upper`."
-in_level(slack::BalanceSlack, level::Symbol) =
-    level == :lower ? slack.mode != "never" : slack.mode == "always"
+"Whether `slack` is in a model that has the `lower_only` slacks (`with_lower_only`) or doesn't."
+in_model(slack::BalanceSlack, with_lower_only::Bool) =
+    slack.mode == "always" || (with_lower_only && slack.mode == "lower_only")
 
 """
-The balance slacks of the models of `level` (`:lower` or `:upper`), from `settings`
-(`MPPDCSettings`), built for `years` (as from `lower_level_years`; only `dera_year` is used
-here: DG that the DER aggregator dispatches isn't curtailed). `der_capacity(y, z, h, m)` and
+A model's balance slacks, from `settings` (`MPPDCSettings`): the `always` ones and, if
+`with_lower_only`, the `lower_only` ones. They are built for `years` (as from
+`lower_level_years`; only `dera_year` is used here: DG that the DER aggregator dispatches isn't
+curtailed). `der_capacity(y, z, h, m)` and
 `dg_year(y)` are the level's customer DG capacity, as `add_dispatch_constraints!` takes it,
 and the year it's counted in; the two levels count it differently until the Years PR settles
 it (see the plan's "Years" note).
 """
 function balance_slacks(
-    settings, level, ipp, model_data, customers, der_aggregator, green_developer, years;
-    der_capacity, dg_year,
+    settings, ipp, model_data, customers, der_aggregator, green_developer, years;
+    with_lower_only, der_capacity, dg_year,
 )
     (; dera_year) = years
     z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
@@ -171,17 +172,20 @@ function balance_slacks(
             ),
         ),
     ]
-    return [s for s in slacks if in_level(s, level)]
+    return [s for s in slacks if in_model(s, with_lower_only)]
 end
 
 """
 The lower level's balance slacks (see `balance_slacks`), for the lower level and its
-hand-written dual, built for `years` (see `lower_level_years`).
+hand-written dual, built for `years` (see `lower_level_years`). `with_lower_only` is for a lower
+level that is infeasible without the `lower_only` slacks (see `solve_lower_level!`).
 """
-lower_level_balance_slacks(settings, ipp, model_data, customers, der_aggregator, green_developer, years) =
+lower_level_balance_slacks(
+    settings, ipp, model_data, customers, der_aggregator, green_developer, years; with_lower_only,
+) =
     balance_slacks(
-        settings, :lower, ipp, model_data, customers, der_aggregator, green_developer, years;
-        der_capacity = (y, z, h, m) -> customers.total_der_capacity_my_delay_update(y, z, h, m), dg_year = y -> y,
+        settings, ipp, model_data, customers, der_aggregator, green_developer, years;
+        with_lower_only, der_capacity = (y, z, h, m) -> customers.total_der_capacity_my_delay_update(y, z, h, m), dg_year = y -> y,
     )
 
 "The upper level's balance slacks (see `balance_slacks`), for the customers' and DER aggregator's current years."
@@ -189,8 +193,8 @@ function upper_level_balance_slacks(settings, ipp, model_data, customers, der_ag
     cust_year = customers.current_year
     dera_year = der_aggregator.current_year
     return balance_slacks(
-        settings, :upper, ipp, model_data, customers, der_aggregator, green_developer, (; cust_year, dera_year);
-        der_capacity = (y, z, h, m) -> customers.total_der_capacity_my(cust_year, z, h, m), dg_year = y -> cust_year,
+        settings, ipp, model_data, customers, der_aggregator, green_developer, (; cust_year, dera_year);
+        with_lower_only = false, der_capacity = (y, z, h, m) -> customers.total_der_capacity_my(cust_year, z, h, m), dg_year = y -> cust_year,
     )
 end
 

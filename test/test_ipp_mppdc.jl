@@ -63,30 +63,58 @@ end
     der_aggregator = (aggregation_level = (y, z) -> 0.25,)
     green_developer = (index_j = [:wind], green_tech_buildout_my = (y, j, z, h) -> 50.0)
     pv_capacity(y, z, h, m) = 20.0 + 10.0 * (model_data.year(y) - 2020)
-    slacks(level; settings...) = HEM.balance_slacks(
-        MPPDCSettings(; settings...), level, ipp, model_data, customers, der_aggregator, green_developer,
-        (; dera_year = :unused); der_capacity = pv_capacity, dg_year = identity,
+    slacks(with_lower_only; settings...) = HEM.balance_slacks(
+        MPPDCSettings(; settings...), ipp, model_data, customers, der_aggregator, green_developer,
+        (; dera_year = :unused); with_lower_only, der_capacity = pv_capacity, dg_year = identity,
     )
     limits(slacks, y) = Dict(s.name => isnothing(s.limit) ? nothing : [s.limit(y, :z1, :d1, t) for t in (:t1, :t2)] for s in slacks)
 
-    in_2022 = limits(slacks(:lower), years[2])
+    in_2022 = limits(slacks(true), years[2])
     @test isnothing(in_2022[:lost_load])
     @test in_2022[:curtail_exports] == [5.0, 0.0]
     @test in_2022[:curtail_imports] == [0.0, 3.0]
     @test in_2022[:curtail_green_tech] ≈ [40.0, 40.0]             # 0.4 * (50 + 50)
     @test in_2022[:curtail_dg] ≈ fill(0.5 * 40 * 0.75 * 1.1, 2)
     # only PV adopted from 2022 on
-    @test limits(slacks(:lower; dg_curtailable_from_year = 2022), years[2])[:curtail_dg] ≈ fill(0.5 * 10 * 0.75 * 1.1, 2)
-    @test limits(slacks(:lower; dg_curtailable_from_year = 2022), years[1])[:curtail_dg] == [0.0, 0.0]
+    @test limits(slacks(true; dg_curtailable_from_year = 2022), years[2])[:curtail_dg] ≈ fill(0.5 * 10 * 0.75 * 1.1, 2)
+    @test limits(slacks(true; dg_curtailable_from_year = 2022), years[1])[:curtail_dg] == [0.0, 0.0]
 
     # lost load and undelivered exports add supply; curtailment removes it
-    @test Dict(s.name => s.sign for s in slacks(:lower)) == Dict(
+    @test Dict(s.name => s.sign for s in slacks(true)) == Dict(
         :lost_load => 1, :curtail_exports => 1, :curtail_green_tech => -1, :curtail_imports => -1, :curtail_dg => -1,
     )
-    # each level has the slacks its modes allow; by default the upper level has only green tech
-    @test [s.name for s in slacks(:upper)] == [:curtail_green_tech]
-    @test [s.name for s in slacks(:upper; lost_load = "always", curtail_green_tech = "never")] == [:lost_load]
-    @test :curtail_green_tech ∉ [s.name for s in slacks(:lower; curtail_green_tech = "never")]
+    # without the lower_only slacks, only green tech's is left by default
+    @test [s.name for s in slacks(false)] == [:curtail_green_tech]
+    @test [s.name for s in slacks(false; lost_load = "always", curtail_green_tech = "never")] == [:lost_load]
+    @test :curtail_green_tech ∉ [s.name for s in slacks(true; curtail_green_tech = "never")]
+end
+
+@testset "balance slacks: solve_with_fallback" begin
+    # a generator of at most 6 MW, and lost load if it's in the model's slacks, meet demand
+    lost_load = HEM.BalanceSlack(:lost_load, "lower_only", 1.0, 100.0, nothing)
+    function solve(demand; solvers = [:default, :presolve], fallback_slacks = [lost_load])
+        tried = []
+        model, solver = HEM.solve_with_fallback(solvers, HEM.BalanceSlack[], fallback_slacks) do slacks, solver
+            push!(tried, (length(slacks), solver))
+            model = Model(HiGHS.Optimizer)
+            set_silent(model)
+            @variable(model, 0 <= g <= 6)
+            @variable(model, 0 <= unserved <= (isempty(slacks) ? 0 : Inf))
+            @constraint(model, g + unserved == demand)
+            optimize!(model)
+            return model
+        end
+        return termination_status(model), solver, tried
+    end
+    # feasible, even if only just: the slack is never added
+    @test solve(6.0) == (MOI.OPTIMAL, :default, [(0, :default)])
+    # infeasible with every solver setting: solved with the slack
+    @test_logs (:info, r"Retrying") (:warn, r"lower_only slacks: lost_load") begin
+        @test solve(10.0) == (MOI.OPTIMAL, :default, [(0, :default), (0, :presolve), (1, :default)])
+    end
+    # infeasible, with no lower_only slacks to add
+    @test solve(10.0; fallback_slacks = HEM.BalanceSlack[]) ==
+          (MOI.INFEASIBLE, :presolve, [(0, :default), (0, :presolve)])
 end
 
 @testset "balance slacks: primal and dual" begin
