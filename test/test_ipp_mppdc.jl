@@ -47,10 +47,12 @@ end
     @test ipp_options(dg_curtailment_cost = -1.0).mppdc.dg_curtailment_cost == -1.0
 end
 
-@testset "balance slacks: limits and modes" begin
-    # One zone and customer group. Hour t1 exports 5 MW and t2 imports 3 MW (eximport_my is net
-    # export). PV has availability 0.5, and 20 MW of it, from before the run, plus 10 MW adopted in
-    # each of 2021 and 2022. The DER aggregator dispatches a quarter of the PV; losses are 10%.
+@testset "net demand, and balance slacks' limits and modes" begin
+    # One zone and customer group, solving 2022 before the customers and DER aggregator do. Load is
+    # 100 MW. Hour t1 exports 5 MW and t2 imports 3 MW (eximport_my is net export). PV has
+    # availability 0.5. There were 20 MW of it before the run; 2022's existing PV is 12 MW more, and
+    # 10 MW were adopted in 2021. In 2021 the DER aggregator took on a quarter of the 8 MW of PV
+    # that had storage then. Losses are 10%.
     years = [Symbol("2021"), Symbol("2022")]
     z_h_map = HEM.DimensionSet{2}(
         "index_z_h_map", "", "", (HEM.Dimension("index_z", [:z1]), HEM.Dimension("index_h", [:h1])), [(:z1, :h1)],
@@ -59,13 +61,26 @@ end
     ipp = (
         eximport_my = (y, z, d, t) -> t == :t1 ? 5.0 : -3.0, rho_C_my = (p, j, z, d, t) -> 0.4, loss_dist = 0.1,
     )
-    customers = (rho_DG = (h, m, z, d, t) -> 0.5, x_DG_new_my = (y, h, z, m) -> 10.0)
-    der_aggregator = (aggregation_level = (y, z) -> 0.25,)
+    customers = (
+        current_year = years[1], index_m = [:BTMPV, :BTMStorage], gamma = (z, h) -> 1.0, d_my = (y, h, z, d, t) -> 100.0,
+        rho_DG = (h, m, z, d, t) -> m == :BTMPV ? 0.5 : 0.0,
+        x_DG_new_my = (y, h, z, m) -> y == years[1] ? 10.0 : 0.0,
+        total_der_capacity_my = (y, z, h, m) -> y == years[1] ? 30.0 : 42.0,
+        total_pv_stor_capacity_my = (y, z, h, m) -> y == years[1] ? 8.0 : 9.0,
+    )
+    der_aggregator = (current_year = years[1], aggregation_level = (y, z) -> y == years[1] ? 0.25 : NaN)
     green_developer = (index_j = [:wind], green_tech_buildout_my = (y, j, z, h) -> 50.0)
-    pv_capacity(y, z, h, m) = 20.0 + 10.0 * (model_data.year(y) - 2020)
+
+    # 2022's load and existing PV and 2021's adoption, less what the aggregator took on in 2021
+    net_load = 100.0 - 0.5 * (42 - 0.25 * 8) * 1.1
+    @test HEM.net_customer_load(ipp, model_data, customers, der_aggregator, years[2], :z1, :d1, :t1) ≈ net_load
+    # net exports add to demand; green subscriptions' output (0.4 * (50 + 50)) meets some of it
+    @test [
+        HEM.net_demand(ipp, model_data, customers, der_aggregator, green_developer, years[2], :z1, :d1, t) for t in (:t1, :t2)
+    ] ≈ [net_load + 5 - 40, net_load - 3 - 40]
+
     slacks(with_lower_only; settings...) = HEM.balance_slacks(
-        MPPDCSettings(; settings...), ipp, model_data, customers, der_aggregator, green_developer,
-        (; dera_year = :unused); with_lower_only, der_capacity = pv_capacity, dg_year = identity,
+        MPPDCSettings(; settings...), ipp, model_data, customers, der_aggregator, green_developer; with_lower_only,
     )
     limits(slacks, y) = Dict(s.name => isnothing(s.limit) ? nothing : [s.limit(y, :z1, :d1, t) for t in (:t1, :t2)] for s in slacks)
 
@@ -74,10 +89,9 @@ end
     @test in_2022[:curtail_exports] == [5.0, 0.0]
     @test in_2022[:curtail_imports] == [0.0, 3.0]
     @test in_2022[:curtail_green_tech] ≈ [40.0, 40.0]             # 0.4 * (50 + 50)
-    @test in_2022[:curtail_dg] ≈ fill(0.5 * 40 * 0.75 * 1.1, 2)
-    # only PV adopted from 2022 on
-    @test limits(slacks(true; dg_curtailable_from_year = 2022), years[2])[:curtail_dg] ≈ fill(0.5 * 10 * 0.75 * 1.1, 2)
-    @test limits(slacks(true; dg_curtailable_from_year = 2022), years[1])[:curtail_dg] == [0.0, 0.0]
+    @test in_2022[:curtail_dg] ≈ fill(0.5 * 42 * 0.75 * 1.1, 2)
+    # only PV adopted from 2022 on: none yet
+    @test limits(slacks(true; dg_curtailable_from_year = 2022), years[2])[:curtail_dg] == [0.0, 0.0]
 
     # lost load and undelivered exports add supply; curtailment removes it
     @test Dict(s.name => s.sign for s in slacks(true)) == Dict(
@@ -179,20 +193,20 @@ end
         "balance_slack_my", dim("index_y", [y2021, y2022]), dim("index_balance_slack", copy(HEM.BALANCE_SLACK_NAMES)),
         dim("index_z", [:z1]), dim("index_d", [:d1]), dim("index_t", [:t1]),
     )
-    # a solved lower level built for the previous year (year_shift = -1), with 3 MWh of lost load
+    # a solved model with 3 MWh of lost load
     model = Model(HiGHS.Optimizer)
     set_silent(model)
-    @variable(model, 3 <= lost_load[[y2021], [:z1], [:d1], [:t1]] <= 3)
+    @variable(model, 3 <= lost_load[[y2022], [:z1], [:d1], [:t1]] <= 3)
     model.ext[:balance_slacks] = [HEM.BalanceSlack(:lost_load, "lower_only", 1.0, 1.0, nothing)]
     optimize!(model)
 
     saved = param()
-    HEM.save_balance_slacks!(saved, model, model_data, -1)
-    @test saved(y2022, :lost_load, :z1, :d1, :t1) == 3.0  # moved to the window's year
+    HEM.save_balance_slacks!(saved, model, model_data)
+    @test saved(y2022, :lost_load, :z1, :d1, :t1) == 3.0
     @test saved(y2022, :curtail_dg, :z1, :d1, :t1) == 0.0  # not in the model
     @test saved(y2021, :lost_load, :z1, :d1, :t1) == 0.0   # outside the window: untouched
 
-    HEM.save_balance_slacks!(saved, nothing, model_data, 0)
+    HEM.save_balance_slacks!(saved, nothing, model_data)
     @test saved(y2022, :lost_load, :z1, :d1, :t1) == 0.0
 end
 

@@ -149,12 +149,9 @@ function choose_der_builds!(
 
     for (z, h) in model_data.index_z_h_map
         for m in customers.index_m
-            customers.x_DG_new_my(reg_year_index, h, z, m, :) .= customers.x_DG_new(h, z, m)
             customers.MaxDG_my(reg_year_index, z, h, m, :) .= customers.MaxDG(z, h, m)
-            # cumulative capacity, read by the bulk system agents (e.g., the VIU utility)
-            update_total_capacity!(customers.total_der_capacity_my, customers.x_DG_new, model_data, reg_year, z, h, m)
         end
-        update_total_capacity_pv_only_builds!(customers, model_data, reg_year, z, h)
+        record_der_builds!(customers, model_data, reg_year, z, h; pv_stor = false)
     end
 end
 
@@ -245,11 +242,6 @@ function choose_der_builds!(
 
     for (z, h) in model_data.index_z_h_map
         select_der_config!(customers, customer_opts, NetProfit_pv_stor, NetProfit_PV_only, model_data, reg_year, z, h)
-    end
-
-    for (z, h) in model_data.index_z_h_map, m in customers.index_m
-        customers.x_DG_new_my(reg_year_index, h, z, m, :) .= customers.x_DG_new(h, z, m)
-        update_total_capacity!(customers.total_der_capacity_my, customers.x_DG_new, model_data, reg_year, z, h, m)
     end
 
     update_btm_storage_rho!(customers, model_data, reg_year_index)
@@ -515,7 +507,7 @@ function adopt_pv_stor!(customers::CustomerGroup, payback::ParamArray, model_dat
     customers.x_DG_new(h, z, :BTMStorage, :) .=
         customers.x_DG_new(h, z, :BTMPV) * customers.Opti_DG(z, h, :BTMStorage) / customers.Opti_DG(z, h, :BTMPV)
 
-    update_total_capacity_pv_stor_builds!(customers, model_data, reg_year, z, h)
+    record_der_builds!(customers, model_data, reg_year, z, h; pv_stor = true)
 end
 
 """
@@ -536,15 +528,15 @@ function adopt_pv_only!(customers::CustomerGroup, payback::ParamArray, model_dat
         max(0.0, customers.A_pv(z, h) * customers.MaxDG_pv(z, h) - customers.x_DG_E(h, z, :BTMPV))
     customers.x_DG_new(h, z, :BTMStorage, :) .= 0.0
 
-    update_total_capacity_pv_only_builds!(customers, model_data, reg_year, z, h)
+    record_der_builds!(customers, model_data, reg_year, z, h; pv_stor = false)
 end
 
 "No DER built for (z, h)."
 function adopt_nothing!(customers::CustomerGroup, model_data::HEMData, reg_year, z::Symbol, h::Symbol)
     customers.x_DG_new(h, z, :BTMPV, :) .= 0.0
     customers.x_DG_new(h, z, :BTMStorage, :) .= 0.0
-    # which function we call doesn't matter since x_DG_new is 0.0
-    update_total_capacity_pv_stor_builds!(customers, model_data, reg_year, z, h)
+    # pv_stor doesn't matter, since x_DG_new is 0.0
+    record_der_builds!(customers, model_data, reg_year, z, h; pv_stor = true)
 end
 
 "Total installed cost of the DER configuration (after ITC) divided by its annual net profit."
