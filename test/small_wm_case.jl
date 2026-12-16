@@ -153,7 +153,7 @@ end
     small_wm_case(; mppdc...)
 
 The small WM case (`write_small_wm_case`), set up but not solved: `input_dir`, `model_data`, the
-options, and the agents. `mppdc` are `MPPDCSettings`.
+options, and the agents (also as the `store` that `solve_agent_problem!` takes). `mppdc` are `MPPDCSettings`.
 """
 function small_wm_case(; mppdc...)
     mppdc_settings = MPPDCSettings(; mppdc...)
@@ -189,7 +189,7 @@ function small_wm_case(; mppdc...)
     store = HEM.AgentStore(HEM.create_agents_and_opts(input_dir, model_data, agent_options, hem_opts))
     agent(T) = HEM.get_agent(T, store)
     return (;
-        input_dir, model_data, hem_opts, ipp_opts, agent_options,
+        input_dir, model_data, hem_opts, ipp_opts, agent_options, store,
         ipp = agent(HEM.IPPGroup), regulator = agent(HEM.Regulator), customers = agent(HEM.CustomerGroup),
         der_aggregator = agent(HEM.DERAggregator), green_developer = agent(HEM.GreenDeveloper),
     )

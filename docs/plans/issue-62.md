@@ -1,6 +1,6 @@
 # Plan: issue #62, WM MPPDC infeasibility
 
-Status as of 2026-12-09 (evening). Work goes through the integration branch `eh/issue-62-develop`: each step is its own PR into it, and one final PR from it into `main` closes #62.
+Status as of 2026-12-16. Work goes through the integration branch `eh/issue-62-develop`: each step is its own PR into it, and one final PR from it into `main` closes #62.
 
 ## The problem
 
@@ -18,9 +18,9 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
 | 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75, 2b: #78, 2c: #79 | 2a merged (integration check identical, job 20294776); 2b merged (integration check: same path, slightly different solutions, accepted; job 20298253); 2c merged (integration check identical, job 20358803) |
 | Lost load and curtailment in the dispatch both levels share | #80, merged | before the Years PR; changes results, so its own PR (step 3, item 2, moved earlier; see "Lost load and curtailment" below) |
-| Build both levels from the same years and data | #81, in review | changes results from the second year on, as expected (integration runs: jobs 20379839, 20379840; see "Years" below) |
-| Small WM test case | #82, in review, stacked on #81 | `test/small_wm_case.jl`: made-up inputs, solved with HiGHS and Ipopt in the test suite. Tests that the lower level's solution is feasible in the upper level, reproduces the 2023 failure below, and does a full run |
-| Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
+| Build both levels from the same years and data | #81, merged | changes results from the second year on, as expected (integration runs: jobs 20379839, 20379840; see "Years" below) |
+| Small WM test case | #82, merged | `test/small_wm_case.jl`: made-up inputs, solved with HiGHS and Ipopt in the test suite. Tests that the lower level's solution is feasible in the upper level, reproduces the 2023 failure below, and does a full run |
+| Best duality gap shared across IPPs and equilibrium iterations (#71) | in review | changes results only with `max_iterations > 1` (see "Repeated equilibrium iterations" below) |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
 | Storage as a subset of one technology set, instead of separate variables | #76 | issue; after #62. 2b's shared dispatch builder takes existing and new storage as two entries of one storage loop, a step towards it |
@@ -87,6 +87,14 @@ What changes:
 Integration runs of b2fa95f, which has these rules:
 - **BA-level WM and VIU (job 20379839), against d3f7f1e.** VIU is identical. WM's gaps are 1.74%, 3.06% and 2.27% (before: 1.74%, 3.63%, 2.29%). The first lower level of 2022 and of 2023 needs the slacks, the second doesn't. The highest 2022 LMP is \$135, in one step where a \$117/MWh unit has to run. The revenue requirement changes by -1.8% in 2022 and +1.5% in 2023.
 - **WM with supply choice (job 20379840), against a9d3de5.** Same pattern: gaps of 1.74%, 3.47% and 2.29% (before: 1.74%, 3.62%, 2.06%), and a revenue requirement change of -1.0% and +0.3%.
+
+### Repeated equilibrium iterations
+
+#71: the best duality gap was stored in `IPPGroup` by year and never reset, so a later equilibrium iteration's result was saved only if its gap beat every earlier one's. Now each call of `solve_agent_problem_ipp_cap` (one IPP, one equilibrium iteration) keeps its own best result. If a call gets no acceptable result, that's an error, also in later equilibrium iterations; keeping the earlier plan would look like convergence. Single-pass runs (`max_iterations = 1`, the default) don't change.
+
+In the small WM case with `max_iterations = 8`, the old code "converges" in 3 iterations in every year, but the IPP never changes its first plan. With the fix, the run stops with an error in 2021's fourth iteration. So repeated iterations don't work yet, for two reasons the bug hid:
+- **The convergence measure.** It is the largest relative change in any build or retirement, so a build that goes from solver noise (about 1e-7 MW) to a real value counts as a change of 1e9. `compute_difference_percentage_maximum_one_norm` needs an absolute tolerance in MW.
+- **Plans just short of the new load.** The IPP keeps just enough capacity for the load it saw. Here the load then rises a little, the next lower level needs the `lower_only` slacks (10 MWh of lost load), and the upper level is infeasible with those duals in all 10 tries, which reuse them. Step 3, items 1 and 3, address this.
 
 ### Lost load and curtailment
 
@@ -177,7 +185,8 @@ Changes to consider, in order:
    - Curtailment goes in the dispatch builder 2b shares between the levels, with its dual in the upper level's dual-feasibility constraints.
    - Also allow unserved load at a configurable value of lost load, even though no IIS so far shows a shortfall.
    - Curtailment and lost load are done first, in their own PR before the Years PR.
-3. When the upper level stays infeasible, reset to wide bounds instead of reusing stale ones.
+   The windows also set prices, so wider isn't free. When every unit is at full output, any price at or above the costliest unit's cost fits the dispatch, and the IPP picks the highest its windows allow. A unit's margin can be at most `1 + bound_size` times its lower-level margin, so the unit with the smallest positive margin sets the limit. In the b2fa95f WM run (20:00 on d232, 2022), least-cost dispatch gives \$117.40/MWh. A p131 gas-ct that costs \$61.18 then allows at most 61.18 + 1.3 × (117.40 − 61.18) = \$134.27, which is the LMP. Check prices against least-cost dispatch when changing the windows.
+3. When the upper level stays infeasible, reset to wide bounds instead of reusing stale ones. Repeated equilibrium iterations need this too (see "Repeated equilibrium iterations").
 4. Gurobi `NumericFocus` and scaling settings for the MPPDC solves; coefficients reached about 1e15 in #62.
 5. Only if needed: bound the duals using the lower-level dual problem, e.g. an interior (barrier) solution, or optimization-based bound tightening.
 

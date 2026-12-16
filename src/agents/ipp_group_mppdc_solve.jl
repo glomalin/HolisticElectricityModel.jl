@@ -21,7 +21,6 @@ function solve_agent_problem_ipp_cap(
     green_developer = get_agent(GreenDeveloper, agent_store)
     settings = ipp_opts.mppdc
 
-    reg_year, reg_year_index = get_reg_year(model_data)
     x_R_before = ParamArray(ipp.x_R_my)
     x_C_before = ParamArray(ipp.x_C_my)
     delta_t = model_data.delta_t.value
@@ -40,6 +39,9 @@ function solve_agent_problem_ipp_cap(
     upper_level_ever_solved = false
     lower_level_conflict_reported = false
     bounds_lower = nothing
+    # The best result of this call, which is the one saved in `ipp`. It starts over in each call, so
+    # every IPP and every equilibrium iteration saves its own result.
+    best = (gap = Inf, used_fallback = false)
 
     for iter in 1:max_iter
         @info "IPP Problem Iteration $(iteration_year) - $(iter)"
@@ -113,26 +115,21 @@ function solve_agent_problem_ipp_cap(
             customers, der_aggregator, green_developer
         )
 
-        if is_better_result(
-            (gap = lower_level_duality_gap, used_fallback = used_fallback_slacks(bounds_lower)),
-            saved_result(ipp, settings, model_data),
-            acceptable_duality_gap,
-        )
-            ipp.lower_level_duality_gap(reg_year_index, :) .= lower_level_duality_gap
-
+        result = (gap = lower_level_duality_gap, used_fallback = used_fallback_slacks(bounds_lower))
+        if is_better_result(result, best, acceptable_duality_gap)
+            best = result
             ipp_cap_save_results(
                 WMDER_IPP, ipp, p_star, model_data, delta_t,
                 customers, der_aggregator, green_developer, regulator, bounds_lower,
             )
         end
 
-        saved = saved_result(ipp, settings, model_data)
-        saved.gap <= preferred_duality_gap && !saved.used_fallback && break
+        best.gap <= preferred_duality_gap && !best.used_fallback && break
         # Solve the lower level again, with the saved plan's capacity, for better McCormick bounds
         skip_lower = false
-        if saved.gap > preferred_duality_gap || lower_level_duality_gap > preferred_duality_gap
+        if best.gap > preferred_duality_gap || lower_level_duality_gap > preferred_duality_gap
             bound_size = bound_size * bound_adjust
-            @info("Duality gap $(max(saved.gap, lower_level_duality_gap)) is greater than $(preferred_duality_gap). " *
+            @info("Duality gap $(max(best.gap, lower_level_duality_gap)) is greater than $(preferred_duality_gap). " *
                   "Re-running lower level problem and applying McCormick bounds with $(bound_size)")
         else
             @info("The McCormick bounds came from a lower level that needed the lower_only slacks, which set " *
@@ -141,8 +138,7 @@ function solve_agent_problem_ipp_cap(
     end
 
     check_mppdc_result(
-        WMDER_IPP, saved_result(ipp, settings, model_data), upper_level_ever_solved,
-        settings, p_star, iteration_year, export_file_path,
+        WMDER_IPP, best, upper_level_ever_solved, settings, p_star, iteration_year, export_file_path,
     )
 
     return compute_difference_percentage_maximum_one_norm([
@@ -159,31 +155,18 @@ used_fallback_slacks(lower) = any(s.mode == "lower_only" for s in lower.ext[:bal
 used_fallback_slacks(::Nothing) = false
 
 """
-The result saved in `ipp` for the window, as `(; gap, used_fallback)`: its lower-level duality gap,
-and whether its McCormick bounds came from a lower level that used the `lower_only` slacks. It may
-be from an earlier equilibrium iteration. Before any is saved, the gap is the initial value, 100.
+Whether the result `new` should replace `best`. Both are `(; gap, used_fallback)`: the lower-level
+duality gap, and whether the McCormick bounds came from a lower level that needed the `lower_only`
+slacks. The one with the smaller gap is better. But a lower level that needed those slacks has their
+costs as prices, and the McCormick bounds keep the upper level's prices near them, so a result
+without them, if its gap is acceptable, is better than any result with them.
 """
-function saved_result(ipp, settings, model_data)
-    used_fallback = any(
-        getfield(settings, name) == "lower_only" && ipp.balance_slack_lower_my(y, name, z, d, t) > 0
-        for y in model_data.index_y, name in BALANCE_SLACK_NAMES, z in model_data.index_z,
-        d in model_data.index_d, t in model_data.index_t
-    )
-    return (; gap = ipp.lower_level_duality_gap(first(model_data.index_y)), used_fallback)
-end
-
-"""
-Whether the result `new` should replace `saved` (both `(; gap, used_fallback)`): the one with the
-smaller duality gap. But a lower level that needed the `lower_only` slacks has their costs as
-prices, and the McCormick bounds keep the upper level's prices near them, so a result without
-them, if its gap is acceptable, is better than any result with them.
-"""
-function is_better_result(new, saved, acceptable_duality_gap)
-    if new.used_fallback != saved.used_fallback
-        without = new.used_fallback ? saved : new
+function is_better_result(new, best, acceptable_duality_gap)
+    if new.used_fallback != best.used_fallback
+        without = new.used_fallback ? best : new
         without.gap <= acceptable_duality_gap && return without === new
     end
-    return new.gap < saved.gap
+    return new.gap < best.gap
 end
 
 """
@@ -779,8 +762,10 @@ end
 """
 Decide whether the MPPDC iteration for IPP `p_star` in `iteration_year` ended acceptably.
 
-`saved` is the saved result (see `saved_result`), possibly from an earlier equilibrium iteration. `upper_model` is the last upper-level
-model solved, and `upper_level_ever_solved` says whether any upper-level solve in this call succeeded.
+`best` is the best result of this call (see `is_better_result`), `upper_model` the last upper-level
+model, and `upper_level_ever_solved` says whether any upper-level solve in this call succeeded.
+Without an acceptable result it's an error in every equilibrium iteration. An earlier iteration's plan
+isn't kept: it answers other agents' earlier decisions, and would look like convergence.
 
 - Best gap at or below `settings.preferred_duality_gap`: log at info level.
 - Best gap above preferred but at or below `settings.acceptable_duality_gap`: log a warning.
@@ -789,14 +774,14 @@ model solved, and `upper_level_ever_solved` says whether any upper-level solve i
 """
 function check_mppdc_result(
     upper_model,
-    saved,
+    best,
     upper_level_ever_solved::Bool,
     settings::MPPDCSettings,
     p_star,
     iteration_year,
     export_file_path::AbstractString,
 )
-    best_gap = saved.gap
+    best_gap = best.gap
     preferred = settings.preferred_duality_gap
     acceptable = settings.acceptable_duality_gap
     label = "MPPDC problem for IPP $(p_star) in $(iteration_year)"
@@ -810,15 +795,11 @@ function check_mppdc_result(
             @warn "$(label) accepted with duality gap $(best_gap), above preferred $(preferred) " *
                   "but within acceptable $(acceptable)."
         end
-        if saved.used_fallback
+        if best.used_fallback
             @warn "The McCormick bounds of the $(label) came from a lower level that needed the " *
                   "lower_only slacks, so its prices may reflect their costs."
         end
-        if !upper_level_ever_solved
-            @warn "The upper level of the $(label) did not solve in any of $(settings.max_iter) " *
-                  "iterations (last status $(status)). Keeping the results from the earlier " *
-                  "equilibrium iteration with duality gap $(best_gap)."
-        elseif !last_solved
+        if !last_solved
             @warn "The last upper-level solve of the $(label) terminated as $(status). Results " *
                   "are from the earlier iteration with duality gap $(best_gap)."
         end

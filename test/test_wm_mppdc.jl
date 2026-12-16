@@ -131,6 +131,37 @@ end
     @test lower_dual_objective(case, lower) ≈ objective_value(lower)
 end
 
+@testset "each equilibrium iteration saves the IPP's response to the current load (#71)" begin
+    case = small_wm_case()
+    (; ipp, ipp_opts, model_data, hem_opts, store, customers) = case
+    model_data.index_y.elements = [Symbol(2021)]
+    load = copy(customers.d_my.values)
+    # whatever the gaps, they can't keep falling with each change in load
+    for scale in (1.0, 1.1, 0.9)
+        customers.d_my.values .= scale .* load
+        HEM.solve_agent_problem!(
+            ipp, ipp_opts, model_data, hem_opts, store, 1, 1, [], mktempdir(), true, false,
+        )
+        y = Symbol(2021)
+        for d in model_data.index_d, t in model_data.index_t
+            supply = sum(
+                sum(ipp.y_E_my(y, :ipp1, k, z, d, t) for k in ipp.index_k_existing) +
+                sum(ipp.y_C_my(y, :ipp1, k, z, d, t) for k in ipp.index_k_new) +
+                sum(
+                    ipp.discharge_E_my(y, :ipp1, s, z, d, t) - ipp.charge_E_my(y, :ipp1, s, z, d, t)
+                    for s in ipp.index_stor_existing
+                ) +
+                sum(
+                    ipp.discharge_C_my(y, :ipp1, s, z, d, t) - ipp.charge_C_my(y, :ipp1, s, z, d, t)
+                    for s in ipp.index_stor_new
+                ) for z in model_data.index_z
+            )
+            demand = sum(HEM.net_demand(ipp, model_data, other_agents(case)..., y, z, d, t) for z in model_data.index_z)
+            @test supply ≈ demand atol = 1e-3
+        end
+    end
+end
+
 @testset "a full run solves every year, without shortage prices" begin
     # After 2021's retirements, the first lower levels of 2022 and 2023 are short of capacity. The
     # gaps that follow are under 10%, so only those bounds make the iteration go on.

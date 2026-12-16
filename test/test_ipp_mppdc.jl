@@ -287,16 +287,16 @@ end
 @testset "is_better_result" begin
     normal(gap) = (; gap, used_fallback = false)
     fallback(gap) = (; gap, used_fallback = true)
-    better(new, saved) = HEM.is_better_result(new, saved, 0.2)
+    better(new, best) = HEM.is_better_result(new, best, 0.2)
 
     # the smaller gap wins
     @test better(normal(0.03), normal(0.04)) && !better(normal(0.04), normal(0.03))
     @test better(fallback(0.03), fallback(0.04)) && !better(fallback(0.04), fallback(0.03))
     # but not over a result whose lower level didn't need the lower_only slacks...
     @test better(normal(0.1), fallback(0.03)) && !better(fallback(0.03), normal(0.1))
-    # ...unless that one's gap isn't acceptable (100 is the value before any result)
+    # ...unless that one's gap isn't acceptable (Inf is the value before any result)
     @test !better(normal(0.3), fallback(0.03)) && better(fallback(0.03), normal(0.3))
-    @test better(fallback(0.3), normal(100.0))
+    @test better(fallback(0.3), normal(Inf))
 end
 
 @testset "check_mppdc_result" begin
@@ -313,9 +313,6 @@ end
     @test_logs (:warn, r"accepted with duality gap 0.1, above preferred 0.05") check(optimal, 0.1, true)
     @test_logs (:warn, r"accepted") (:warn, r"Results are from the earlier iteration") check(
         infeasible, 0.1, true,
-    )
-    @test_logs (:info, r"solved") (:warn, r"Keeping the results from the earlier equilibrium iteration") check(
-        infeasible, 0.03, false,
     )
 
     @test_logs (:info, r"solved") (:warn, r"lower level that needed the lower_only slacks") check(
