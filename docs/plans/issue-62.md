@@ -18,7 +18,7 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
 | 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75, 2b: #78, 2c: #79 | 2a merged (integration check identical, job 20294776); 2b merged (integration check: same path, slightly different solutions, accepted; job 20298253); 2c merged (integration check identical, job 20358803) |
 | Lost load and curtailment in the dispatch both levels share | #80, merged | before the Years PR; changes results, so its own PR (step 3, item 2, moved earlier; see "Lost load and curtailment" below) |
-| Build both levels from the same years and data | #81, in review | changes results from the second year on (see "Years" below) |
+| Build both levels from the same years and data | #81, in review | changes results from the second year on, as expected (integration runs: jobs 20379839, 20379840; see "Years" below) |
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
@@ -82,6 +82,10 @@ What changes:
 - the iteration doesn't stop on a result with such bounds, whatever its gap; it solves the lower level again with the IPP's new plan, which has enough capacity;
 - a result without such bounds, if its gap is acceptable, replaces one with them, even if its gap is larger;
 - the lower level's retry solve has a feasibility tolerance of 1e-4 (`mppdc.lower_retry_feasibility_tol`), since the new plan can be short by rounding (about 2e-6 MW in the small WM test case), which would bring the slacks back.
+
+Integration runs of b2fa95f, which has these rules:
+- **BA-level WM and VIU (job 20379839), against d3f7f1e.** VIU is identical. WM's gaps are 1.74%, 3.06% and 2.27% (before: 1.74%, 3.63%, 2.29%). The first lower level of 2022 and of 2023 needs the slacks, the second doesn't. The highest 2022 LMP is \$135, in one step where a \$117/MWh unit has to run. The revenue requirement changes by -1.8% in 2022 and +1.5% in 2023.
+- **WM with supply choice (job 20379840), against a9d3de5.** Same pattern: gaps of 1.74%, 3.47% and 2.29% (before: 1.74%, 3.62%, 2.06%), and a revenue requirement change of -1.0% and +0.3%.
 
 ### Lost load and curtailment
 
