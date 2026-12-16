@@ -19,6 +19,7 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75, 2b: #78, 2c: #79 | 2a merged (integration check identical, job 20294776); 2b merged (integration check: same path, slightly different solutions, accepted; job 20298253); 2c merged (integration check identical, job 20358803) |
 | Lost load and curtailment in the dispatch both levels share | #80, merged | before the Years PR; changes results, so its own PR (step 3, item 2, moved earlier; see "Lost load and curtailment" below) |
 | Build both levels from the same years and data | #81, in review | changes results from the second year on, as expected (integration runs: jobs 20379839, 20379840; see "Years" below) |
+| Small WM test case | #82, in review, stacked on #81 | `test/small_wm_case.jl`: made-up inputs, solved with HiGHS and Ipopt in the test suite. Tests that the lower level's solution is feasible in the upper level, reproduces the 2023 failure below, and does a full run |
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
