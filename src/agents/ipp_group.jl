@@ -15,6 +15,9 @@ const IPP_ALGORITHM_MAP = Dict(
 "The solves a lost-load or curtailment setting of `MPPDCSettings` can allow it in (see `BalanceSlack`)."
 const BALANCE_SLACK_MODES = ["never", "lower_only", "always"]
 
+"The ways to set each hour's price range (see `price_ranges`)."
+const BOUND_RULES = ["supply_curve", "price"]
+
 "The balance slacks (see `BalanceSlack`): lost load, undelivered exports, and the curtailment of each fixed injection."
 const BALANCE_SLACK_NAMES = [:lost_load, :curtail_exports, :curtail_green_tech, :curtail_imports, :curtail_dg]
 
@@ -22,25 +25,30 @@ const BALANCE_SLACK_NAMES = [:lost_load, :curtail_exports, :curtail_green_tech, 
 Settings for the MPPDC McCormick-envelope iteration used with `IPPOptions{MPPDCMERTransStorage}`.
 This struct is both the `IPPGroup.mppdc` config section and the settings the model uses.
 
-Each simulation year, the lower and upper levels are solved up to `max_iter` times. The McCormick
-bounds on each dual variable are the lower-level dual value times `1 ± bound_size`. `bound_size`
-starts at `initial_bound_size`. It is multiplied by `bound_adjust` (tightened) when the duality gap is
-above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, up to
-`max_bound_size`) when the upper level fails to solve.
+Each simulation year has two steps:
+
+1. Decide. The upper level picks the IPP's plan (its builds and retirements), with prices free to move
+   within loose bounds around the lower level's, so the IPP can foresee some of its effect on them. It is
+   solved once per entry of `decide_bound_sizes`. The lower level then gives each plan's prices, its
+   profit at them, and the center of the next bounds.
+2. Confirm. The upper level is solved with the most profitable plan held fixed and tight bounds, of
+   `confirm_bound_size`. This shows that the whole problem solves at that plan, and gives the results.
 """
 @option struct MPPDCSettings <: Options
-    "Maximum number of lower- and upper-level solves per IPP per year."
-    max_iter::Int = 10
-    "The iteration stops once the duality gap is at or below this, unless the McCormick bounds came from a lower level that needed the `lower_only` slacks."
+    "How the upper level's price bounds are set from the lower level's prices. `supply_curve`: as far as the price can move along the supply curve if a fraction of supply (the bound size) is retired or built. `price`: the price plus or minus a fraction of itself (the bound size)."
+    bound_rule::String = "supply_curve"
+    "Bound sizes of the upper-level solves that decide the plan, in order, as fractions. Each costs an upper-level solve."
+    decide_bound_sizes::Vector{Float64} = [0.3, 0.08]
+    "Bound size of the upper-level solve that confirms the plan, as a fraction. If it doesn't solve, it's tried at 2 and 4 times this size."
+    confirm_bound_size::Float64 = 0.02
+    "Most upper-level solves to decide a plan. Beyond one per entry of `decide_bound_sizes`, and only while no plan meets load, they repeat a solve that failed with bounds twice as wide, or repeat the last size."
+    max_iter::Int = 6
+    "The duality gap of the confirmed plan above which the year's result gets a warning."
     preferred_duality_gap::Float64 = 0.05
-    "The year's result is accepted if the best duality gap is at or below this, with a warning if the gap is above `preferred_duality_gap`; otherwise the run stops with an error. Must be at least `preferred_duality_gap`."
+    "The duality gap above which a plan isn't confirmed. If no plan is, the run stops with an error. Must be at least `preferred_duality_gap`."
     acceptable_duality_gap::Float64 = 0.2
-    "Starting relative half-width of the McCormick bounds on each dual variable. At most `max_bound_size`. Values of 1 or more put the lower bounds at or below zero."
-    initial_bound_size::Float64 = 0.3
-    "Factor by which the bound size is tightened (×`bound_adjust`) or loosened (×`1 + bound_adjust`). Below 1, so that tightening tightens."
-    bound_adjust::Float64 = 0.5
-    "Largest relative half-width the McCormick bounds are loosened to."
-    max_bound_size::Float64 = 0.9
+    "Warn if the IPP retires, or builds, more than this fraction of its capacity in a year. It's only a warning: it doesn't limit the plan."
+    turnover_warning::Float64 = 0.25
     "Upper bound (MW) on the cumulative new capacity, per technology and zone, that the IPP being optimized can build over the look-ahead window."
     max_build::Float64 = 500.0
     "Also solve the hand-written dual of each lower-level problem and warn if its objective differs from the lower level's. A check of the dual algebra that the upper level's dual-feasibility constraints repeat; it costs a second lower-level solve."
@@ -72,12 +80,13 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
 end
 
 config_checks(::Type{MPPDCSettings}) = (
+    bound_rule = OneOf(BOUND_RULES),
+    decide_bound_sizes = EachOf(InRange(0, nothing; open_min = true)),
+    confirm_bound_size = InRange(0, nothing; open_min = true),
     max_iter = InRange(1, nothing),
     preferred_duality_gap = InRange(0, nothing; open_min = true),
     acceptable_duality_gap = InRange(0, nothing; open_min = true),
-    initial_bound_size = InRange(0, nothing; open_min = true),
-    bound_adjust = InRange(0, 1; open_min = true, open_max = true),
-    max_bound_size = InRange(0, nothing; open_min = true),
+    turnover_warning = InRange(0, nothing; open_min = true),
     max_build = InRange(0, nothing; open_min = true),
     lower_retry_feasibility_tol = InRange(1e-9, 1e-2), # the range Gurobi accepts
     lost_load = OneOf(BALANCE_SLACK_MODES),
@@ -97,10 +106,9 @@ function cross_setting_problems(::Type{MPPDCSettings}, s)
         "acceptable_duality_gap ($(s.acceptable_duality_gap)) is less than " *
         "preferred_duality_gap ($(s.preferred_duality_gap))",
     )
-    s.initial_bound_size <= s.max_bound_size || push!(
+    s.max_iter >= length(s.decide_bound_sizes) || push!(
         problems,
-        "initial_bound_size ($(s.initial_bound_size)) is more than " *
-        "max_bound_size ($(s.max_bound_size))",
+        "max_iter ($(s.max_iter)) is less than the number of decide_bound_sizes ($(length(s.decide_bound_sizes)))",
     )
     return problems
 end
@@ -308,9 +316,6 @@ mutable struct IPPGroup <: AbstractIPPGroup
     total_emissions_my::ParamArray
 
     Max_Net_Load_my_dict::Dict
-
-    "The lower-level duals of the last successful lower-level solve, by McCormick term name (see `MCCORMICK_TERMS`). They are nonnegative, since every term's lower-level constraint is `≥` in a minimization; `lower_level_duals` takes absolute values, which only flips the sign of solver noise."
-    last_lower_duals::Dict{Symbol, ParamArray}
 end
 
 
@@ -735,7 +740,6 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
             model_data.index_y
         ),
         Dict(),
-        Dict{Symbol, ParamArray}(),
     )
 end
 

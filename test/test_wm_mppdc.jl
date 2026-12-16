@@ -94,31 +94,14 @@ slack_modes(mode) = (;
     @test termination_status(lower) == OPTIMAL
     @test lower_dual_objective(case, lower) ≈ objective_value(lower)
 
-    # McCormick windows of 1%: little but the lower level's own duals fits
-    bounds = HEM.get_mccormick_bounds(lower, case.ipp, :ipp1, case.model_data; bound_size = 0.01)
-    upper = solve_upper_at_current_plan(case, bounds)
-    @test termination_status(upper) == OPTIMAL
-    gap = HEM.ipp_calc_duality_gap(upper, case.ipp, :ipp1, case.model_data, SMALL_WM_DELTA_T, other_agents(case)...)
-    @test gap ≈ 0 atol = 1e-6
-end
-
-@testset "bounds from the previous year's duals make the upper level infeasible (#62)" begin
-    case = small_wm_case()
-    bounds(lower; settings...) = HEM.get_mccormick_bounds(lower, case.ipp, :ipp1, case.model_data; settings...)
-    # the dual of new PV's output limit, where existing PV sets a price of 0
-    new_pv = (Symbol(2023), :upv, :z2, :d1, :t16)
-    tax_credit = 15 * 200 * SMALL_WM_DELTA_T
-
-    start_year!(case, 2022)
-    bounds(solve_lower(case); bound_size = 0.3)
-    start_year!(case, 2023)
-    from_2022 = bounds(nothing; bound_size = 0.9, skip_lower = true)
-    @test from_2022[:lambda].U(new_pv...) < tax_credit
-    @test termination_status(solve_upper_at_current_plan(case, from_2022)) == INFEASIBLE
-
-    from_2023 = bounds(solve_lower(case); bound_size = 0.3)
-    @test from_2023[:lambda].L(new_pv...) < tax_credit < from_2023[:lambda].U(new_pv...)
-    @test termination_status(solve_upper_at_current_plan(case, from_2023)) == OPTIMAL
+    # bounds of 0.01%: little but the lower level's own prices and duals fits
+    for rule in HEM.BOUND_RULES
+        bounds = HEM.mccormick_bounds(lower, case.ipp, :ipp1, case.model_data, SMALL_WM_DELTA_T; rule, size = 1e-4)
+        upper = solve_upper_at_current_plan(case, bounds)
+        @test termination_status(upper) == OPTIMAL
+        gap = HEM.ipp_calc_duality_gap(upper, case.ipp, :ipp1, case.model_data, SMALL_WM_DELTA_T, other_agents(case)...)
+        @test gap ≈ 0 atol = 1e-6
+    end
 end
 
 @testset "a lower level short of capacity solves with lost load" begin
@@ -129,6 +112,15 @@ end
     @test termination_status(lower) == OPTIMAL
     @test sum(value, lower[:lost_load]) > 0
     @test lower_dual_objective(case, lower) ≈ objective_value(lower)
+
+    # the IPP isn't held to the shortage prices: they can fall to the cost of a running unit
+    prices = HEM.lower_level_prices(lower, case.model_data, SMALL_WM_DELTA_T)
+    short = argmax(prices)
+    @test prices[short...] > 1000
+    for rule in HEM.BOUND_RULES
+        bounds = HEM.mccormick_bounds(lower, case.ipp, :ipp1, case.model_data, SMALL_WM_DELTA_T; rule, size = 0.1)
+        @test bounds.price.L(short...) < bounds.price.U(short...) < 50
+    end
 end
 
 @testset "each equilibrium iteration saves the IPP's response to the current load (#71)" begin
@@ -162,10 +154,54 @@ end
     end
 end
 
-@testset "a full run solves every year, without shortage prices" begin
-    # After 2021's retirements, the first lower levels of 2022 and 2023 are short of capacity. The
-    # gaps that follow are under 10%, so only those bounds make the iteration go on.
-    case = small_wm_case(; preferred_duality_gap = 0.1)
+"The IPP's problem in `year`, as `decide_plan` and `confirm_plan` take it."
+mppdc_problem(case, year) = (;
+    case.ipp, case.ipp_opts, p_star = :ipp1, case.model_data, delta_t = SMALL_WM_DELTA_T, case.regulator,
+    agents = other_agents(case), jump_model = [], year, export_file_path = mktempdir(),
+)
+
+@testset "the most profitable plan is kept, at the lower level's prices" begin
+    case = small_wm_case()
+    (; ipp, model_data) = case
+    start_year!(case, 2022)
+    problem = mppdc_problem(case, 2022)
+    tries = HEM.decide_plan(problem)
+    # the tries differ, so there is something to choose
+    @test length(tries) == 2
+    @test !isapprox(tries[1].profit, tries[2].profit; rtol = 1e-3)
+    best = argmax(t -> t.profit, tries)
+    # the checked profit leaves out what the upper level's bounds let it add to prices
+    @test best.profit < objective_value(best.upper)
+
+    @test HEM.confirm_plan(problem, tries) === best
+    @test sum(ipp.x_C_my(Symbol(2022), :ipp1, k, z) for k in ipp.index_k_new, z in model_data.index_z) ≈
+          sum(value, best.upper[:x_C]) atol = 0.05
+    prices = HEM.lower_level_prices(solve_lower(case), model_data, SMALL_WM_DELTA_T)
+    for ((y, z, d, t), price) in prices
+        @test ipp.LMP_my(y, z, d, t) ≈ price atol = 0.02 * max(abs(price), 10) + 1e-3
+    end
+
+    # a plan that can't meet load isn't a candidate, however profitable
+    short = merge(best, (; meets_load = false, profit = Inf))
+    @test HEM.confirm_plan(problem, [short, tries...]) === best
+    @test_throws r"no plan meets load" HEM.confirm_plan(problem, [short])
+end
+
+@testset "log_turnover" begin
+    case = small_wm_case()
+    (; ipp, model_data) = case
+    model_data.index_y.elements = [Symbol(2021)]
+    existing = sum(ipp.x_E_my(:ipp1, z, k) for k in ipp.index_k_existing, z in model_data.index_z) +
+               sum(ipp.x_stor_E_my(:ipp1, z, s) for s in ipp.index_stor_existing, z in model_data.index_z)
+    ipp.x_C_my(Symbol(2021), :ipp1, :gas, :z1, :) .= 0.1 * existing
+    problem = mppdc_problem(case, 2021)
+    @test_logs (:info, r"retires 0.0% of its capacity and builds 10.0%") HEM.log_turnover(problem, 0.25)
+    @test_logs (:warn, r"builds 10.0%. That is a lot") HEM.log_turnover(problem, 0.05)
+end
+
+@testset "a full run solves every year, without shortage prices: $rule" for rule in HEM.BOUND_RULES
+    # after 2021's retirements, the first lower levels of 2022 and 2023 are short of capacity
+    case = small_wm_case(; bound_rule = rule)
     logger = global_logger()
     output_dir = try
         run_hem(
@@ -184,5 +220,5 @@ end
     @test sum(saved("dera_aggregation_perc.csv", :aggregation_perc)) > 0
     # the costliest generation is $35/MWh; undelivered exports cost $1,000 and lost load $10,000
     @test occursin("Solving it again with the lower_only slacks", read(joinpath(output_dir, "run_hem.log"), String))
-    @test maximum(saved("LMP.csv", :MarginalCost)) < 100
+    @test maximum(saved("LMP.csv", :MarginalCost)) < 40
 end
