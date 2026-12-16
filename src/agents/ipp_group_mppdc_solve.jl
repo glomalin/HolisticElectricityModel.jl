@@ -22,12 +22,6 @@ function solve_agent_problem_ipp_cap(
     settings = ipp_opts.mppdc
 
     reg_year, reg_year_index = get_reg_year(model_data)
-    #### !!!! we also need to do delayed update for customers.total_pv_stor_capacity_my, but need to figure out all the if-else in customer_group !!!! ####
-    # as long as the existing capacity for customers.total_pv_stor_capacity_my does not change from year to year for the simulation period this is fine (such as in this case).
-    for (z,h) in model_data.index_z_h_map, m in (:BTMStorage, :BTMPV)
-        update_total_capacity!(customers.total_der_capacity_my_delay_update, customers.x_DG_new, model_data, reg_year, z, h, m)
-    end
-
     x_R_before = ParamArray(ipp.x_R_my)
     x_C_before = ParamArray(ipp.x_C_my)
     delta_t = model_data.delta_t.value
@@ -47,24 +41,14 @@ function solve_agent_problem_ipp_cap(
     lower_level_conflict_reported = false
     bounds_lower = nothing
 
-    # The first lower-level solve uses the previous year's DER capacities; the upper level, and
-    # any later lower-level solves, use the current year's.
-    # TODO: Only update here on first year? Or find a better place to initialize?
-    set_der_capacity_years!(
-        ipp, customers, der_aggregator, model_data,
-        der_aggregator.previous_year, customers.previous_year,
-    )
-
     for iter in 1:max_iter
         @info "IPP Problem Iteration $(iteration_year) - $(iter)"
         @info "" bound_size lower_level_duality_gap skip_lower
 
         MPPDCMER_lower = nothing
-        lower_years = nothing
         if !skip_lower
-            lower_years = lower_level_years(ipp, model_data, window_length, customers, der_aggregator)
             MPPDCMER_lower, lower_solver = solve_lower_level!(
-                jump_model, ipp, ipp_opts, model_data, delta_t, lower_years,
+                jump_model, ipp, ipp_opts, model_data, delta_t,
                 customers, der_aggregator, green_developer,
             )
             log_balance_slack_use(MPPDCMER_lower, model_data, delta_t, "Lower level")
@@ -88,28 +72,23 @@ function solve_agent_problem_ipp_cap(
             end
             if settings.check_lower_dual
                 check_lower_level_dual(
-                    MPPDCMER_lower, lower_solver, ipp, ipp_opts, model_data, delta_t, lower_years,
+                    MPPDCMER_lower, lower_solver, ipp, ipp_opts, model_data, delta_t,
                     MPPDCMER_lower.ext[:balance_slacks], customers, der_aggregator, green_developer,
                 )
             end
         end
 
-        set_der_capacity_years!(
-            ipp, customers, der_aggregator, model_data,
-            der_aggregator.current_year, customers.current_year,
-        )
-
         if !skip_lower && termination_status(MPPDCMER_lower) in (OPTIMAL, LOCALLY_SOLVED)
             # the lower level whose duals set this iteration's McCormick bounds
-            bounds_lower = (model = MPPDCMER_lower, years = lower_years)
+            bounds_lower = MPPDCMER_lower
         end
         mcbnds = get_mccormick_bounds(
-            MPPDCMER_lower, lower_years, ipp, p_star, model_data;
+            MPPDCMER_lower, ipp, p_star, model_data;
             bound_size = bound_size, skip_lower = skip_lower,
         )
 
-        upper_slacks = upper_level_balance_slacks(
-            settings, ipp, model_data, customers, der_aggregator, green_developer,
+        upper_slacks = balance_slacks(
+            settings, ipp, model_data, customers, der_aggregator, green_developer; with_lower_only = false,
         )
         WMDER_IPP = ipp_cap_upper(
             mcbnds, upper_slacks, ipp, ipp_opts, p_star, model_data, delta_t,
@@ -134,7 +113,11 @@ function solve_agent_problem_ipp_cap(
             customers, der_aggregator, green_developer
         )
 
-        if lower_level_duality_gap < ipp.lower_level_duality_gap(reg_year_index)
+        if is_better_result(
+            (gap = lower_level_duality_gap, used_fallback = used_fallback_slacks(bounds_lower)),
+            saved_result(ipp, settings, model_data),
+            acceptable_duality_gap,
+        )
             ipp.lower_level_duality_gap(reg_year_index, :) .= lower_level_duality_gap
 
             ipp_cap_save_results(
@@ -143,19 +126,22 @@ function solve_agent_problem_ipp_cap(
             )
         end
 
-        if ipp.lower_level_duality_gap(reg_year_index) > preferred_duality_gap
-            # tighten the bound
+        saved = saved_result(ipp, settings, model_data)
+        saved.gap <= preferred_duality_gap && !saved.used_fallback && break
+        # Solve the lower level again, with the saved plan's capacity, for better McCormick bounds
+        skip_lower = false
+        if saved.gap > preferred_duality_gap || lower_level_duality_gap > preferred_duality_gap
             bound_size = bound_size * bound_adjust
-            @info("Duality gap $(ipp.lower_level_duality_gap(reg_year_index)) is greater than $(preferred_duality_gap). "*
+            @info("Duality gap $(max(saved.gap, lower_level_duality_gap)) is greater than $(preferred_duality_gap). " *
                   "Re-running lower level problem and applying McCormick bounds with $(bound_size)")
-            skip_lower = false
         else
-            break
+            @info("The McCormick bounds came from a lower level that needed the lower_only slacks, which set " *
+                  "its prices. Re-running lower level problem with the IPP's new plan.")
         end
     end
 
     check_mppdc_result(
-        WMDER_IPP, ipp.lower_level_duality_gap(reg_year_index), upper_level_ever_solved,
+        WMDER_IPP, saved_result(ipp, settings, model_data), upper_level_ever_solved,
         settings, p_star, iteration_year, export_file_path,
     )
 
@@ -166,26 +152,38 @@ function solve_agent_problem_ipp_cap(
 end
 
 """
-Set the DER aggregator's storage and PV capacity (held by IPP `ipp1`) to their values in
-`dera_year`, and customers' BTM storage availability to its value in `cust_year`.
+Whether `lower`, the lower-level model the McCormick bounds came from, needed the `lower_only` slacks.
+`nothing` if no lower level solved in this call; the bounds then reuse earlier duals.
 """
-function set_der_capacity_years!(ipp, customers, der_aggregator, model_data, dera_year, cust_year)
-    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
-    for z in model_data.index_z
-        # simply assign DERAggregator to a random ipp (ipp1)
-        ipp.x_stor_E_my(:ipp1, z, Symbol("der_aggregator"), :) .= sum(
-            der_aggregator.dera_stor_my(dera_year, z, h) for h in z_to_h_dict[z]
-        )
-        ipp.x_E_my(:ipp1, z, Symbol("dera_pv"), :) .= sum(
-            der_aggregator.dera_pv_my(dera_year, z, h) for h in z_to_h_dict[z]
-        )
-    end
+used_fallback_slacks(lower) = any(s.mode == "lower_only" for s in lower.ext[:balance_slacks])
+used_fallback_slacks(::Nothing) = false
 
-    # TODO: Only update in customers
-    for (z,h) in model_data.index_z_h_map, d in model_data.index_d, t in model_data.index_t
-        customers.rho_DG(h, :BTMStorage, z, d, t, :) .= customers.rho_DG_my(cust_year, h, :BTMStorage, z, d, t)
+"""
+The result saved in `ipp` for the window, as `(; gap, used_fallback)`: its lower-level duality gap,
+and whether its McCormick bounds came from a lower level that used the `lower_only` slacks. It may
+be from an earlier equilibrium iteration. Before any is saved, the gap is the initial value, 100.
+"""
+function saved_result(ipp, settings, model_data)
+    used_fallback = any(
+        getfield(settings, name) == "lower_only" && ipp.balance_slack_lower_my(y, name, z, d, t) > 0
+        for y in model_data.index_y, name in BALANCE_SLACK_NAMES, z in model_data.index_z,
+        d in model_data.index_d, t in model_data.index_t
+    )
+    return (; gap = ipp.lower_level_duality_gap(first(model_data.index_y)), used_fallback)
+end
+
+"""
+Whether the result `new` should replace `saved` (both `(; gap, used_fallback)`): the one with the
+smaller duality gap. But a lower level that needed the `lower_only` slacks has their costs as
+prices, and the McCormick bounds keep the upper level's prices near them, so a result without
+them, if its gap is acceptable, is better than any result with them.
+"""
+function is_better_result(new, saved, acceptable_duality_gap)
+    if new.used_fallback != saved.used_fallback
+        without = new.used_fallback ? saved : new
+        without.gap <= acceptable_duality_gap && return without === new
     end
-    return
+    return new.gap < saved.gap
 end
 
 """
@@ -196,7 +194,7 @@ Returns the model and the solver settings of its last solve. The model's slacks 
 `model.ext[:balance_slacks]`.
 """
 function solve_lower_level!(
-    jump_model, ipp, ipp_opts, model_data, delta_t, years,
+    jump_model, ipp, ipp_opts, model_data, delta_t,
     customers, der_aggregator, green_developer,
 )
     solvers = [
@@ -204,13 +202,13 @@ function solve_lower_level!(
         ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower_presolve"],
     ]
     slacks, fallback_slacks = (
-        lower_level_balance_slacks(
-            ipp_opts.mppdc, ipp, model_data, customers, der_aggregator, green_developer, years; with_lower_only,
+        balance_slacks(
+            ipp_opts.mppdc, ipp, model_data, customers, der_aggregator, green_developer; with_lower_only,
         ) for with_lower_only in (false, true)
     )
     lower, solver = solve_with_fallback(solvers, slacks, fallback_slacks) do slacks, solver
         model = ipp_cap_lower(
-            ipp, ipp_opts, model_data, delta_t, years, slacks,
+            ipp, ipp_opts, model_data, delta_t, slacks,
             customers, der_aggregator, green_developer, solver
         )
         return optimize_mppdc_model!(
@@ -366,11 +364,11 @@ repeat, doesn't match the lower level. Warns if the relative difference is above
 `LOWER_DUAL_CHECK_TOL` or either problem didn't solve.
 """
 function check_lower_level_dual(
-    lower, solver, ipp, ipp_opts, model_data, delta_t, years, slacks,
+    lower, solver, ipp, ipp_opts, model_data, delta_t, slacks,
     customers, der_aggregator, green_developer,
 )
     lower_dual = ipp_cap_lower_dual(
-        ipp, ipp_opts, model_data, delta_t, years, slacks,
+        ipp, ipp_opts, model_data, delta_t, slacks,
         customers, der_aggregator, green_developer, solver
     )
     optimize_mppdc_model!(
@@ -400,15 +398,14 @@ end
 McCormick bounds for the upper-level problem, a `DualWindow` per term name in
 `MCCORMICK_TERMS`, of size `bound_size` around the lower-level duals.
 
-The duals come from `lower`, built for `lower_years` (see `lower_level_years`), if it solved
-(and `skip_lower` is false); they are then kept in `ipp.last_lower_duals`. Otherwise the last
-kept duals are used.
+The duals come from `lower` if it solved (and `skip_lower` is false); they are then kept in
+`ipp.last_lower_duals`. Otherwise the last kept duals are used.
 """
-function get_mccormick_bounds(lower, lower_years, ipp, p_star, model_data; bound_size, skip_lower = false)
+function get_mccormick_bounds(lower, ipp, p_star, model_data; bound_size, skip_lower = false)
     if !skip_lower && termination_status(lower) in (OPTIMAL, LOCALLY_SOLVED)
         @info("Lower-level problem completed successfully. Calculate and save McCormick bound parameters.")
         duals = Dict(
-            term.name => lower_level_duals(lower, term, ipp, p_star, model_data, lower_years.year_shift)
+            term.name => lower_level_duals(lower, term, ipp, p_star, model_data)
             for term in MCCORMICK_TERMS
         )
         merge!(ipp.last_lower_duals, duals)
@@ -432,11 +429,8 @@ function get_mccormick_bounds(lower, lower_years, ipp, p_star, model_data; bound
     )
 end
 
-"""
-The absolute values of `term`'s duals for `p_star` in the solved lower-level model. The lower
-level's years are shifted by `year_shift` from the current years.
-"""
-function lower_level_duals(lower, term::McCormickTerm, ipp, p_star, model_data, year_shift)
+"The absolute values of `term`'s duals for `p_star` in the solved lower-level model."
+function lower_level_duals(lower, term::McCormickTerm, ipp, p_star, model_data)
     duals = mccormick_param("$(term.name)_param", term, ipp, model_data)
     fill!(duals, NaN)
     first_t = first(model_data.index_t.elements)
@@ -446,8 +440,7 @@ function lower_level_duals(lower, term::McCormickTerm, ipp, p_star, model_data, 
         else
             term.lower_constraint
         end
-        y_minus = Symbol(model_data.year(y) + year_shift)
-        duals(y, s, z, d, t, :) .= abs(dual.(lower[con][y_minus, p_star, s, z, d, t]))
+        duals(y, s, z, d, t, :) .= abs(dual.(lower[con][y, p_star, s, z, d, t]))
     end
     return duals
 end
@@ -501,9 +494,6 @@ function ipp_calc_duality_gap(
     customers, der_aggregator, green_developer
 )
 
-    cust_year = customers.current_year
-    dera_year = der_aggregator.current_year
-
     # report lower level duality gap
     lower_level_primal_obj = DataFrame()
     lower_level_dual_obj = DataFrame()
@@ -522,7 +512,7 @@ function ipp_calc_duality_gap(
         lower_level_dual_obj[1, y] = value(
             lower_dual_objective(
                 WMDER_IPP, ipp, p_star, model_data, customers, der_aggregator, green_developer,
-                cust_year, dera_year, products, slacks, y,
+                products, slacks, y,
             ),
         )
     end
@@ -540,10 +530,6 @@ function ipp_cap_save_results(
     WMDER_IPP, ipp, p_star, model_data, delta_t,
     customers, der_aggregator, green_developer, regulator, bounds_lower,
 )
-    cust_year = customers.current_year
-    dera_year = der_aggregator.current_year
-    gd_year = green_developer.current_year
-
     # Save Results
     for y in model_data.index_y, k in ipp.index_k_existing, z in model_data.index_z
         ipp.x_R_my(y, p_star, k, z, :) .= value.(WMDER_IPP[:x_R][y, k, z])
@@ -581,12 +567,9 @@ function ipp_cap_save_results(
     for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
         ipp.LMP_my(y, z, d, t, :) .= ipp.miu_my(y, z, d, t) / (model_data.omega(d) * delta_t)
     end
-    save_balance_slacks!(ipp.balance_slack_my, WMDER_IPP, model_data, 0)
+    save_balance_slacks!(ipp.balance_slack_my, WMDER_IPP, model_data)
     # without a lower-level solve in this call (the bounds reused earlier duals), zeros
-    save_balance_slacks!(
-        ipp.balance_slack_lower_my, isnothing(bounds_lower) ? nothing : bounds_lower.model,
-        model_data, isnothing(bounds_lower) ? 0 : bounds_lower.years.year_shift,
-    )
+    save_balance_slacks!(ipp.balance_slack_lower_my, bounds_lower, model_data)
 
     for y in model_data.index_y,
         p in ipp.index_p,
@@ -783,14 +766,12 @@ end
 
 """
 Save the lost load and curtailment (MWh) in the solved `model` to `param`, for the window's
-years; slacks not in `model` get zero. The model's years are the window's shifted by
-`year_shift` (see `lower_level_years`). With `model = nothing`, all zero.
+years; slacks not in `model` get zero. With `model = nothing`, all zero.
 """
-function save_balance_slacks!(param, model, model_data, year_shift)
+function save_balance_slacks!(param, model, model_data)
     in_model = isnothing(model) ? Set{Symbol}() : Set(s.name for s in model.ext[:balance_slacks])
     for y in model_data.index_y, name in BALANCE_SLACK_NAMES, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-        model_y = Symbol(Int(model_data.year(y) + year_shift))
-        param(y, name, z, d, t, :) .= name in in_model ? value(model[name][model_y, z, d, t]) : 0.0
+        param(y, name, z, d, t, :) .= name in in_model ? value(model[name][y, z, d, t]) : 0.0
     end
     return
 end
@@ -798,8 +779,7 @@ end
 """
 Decide whether the MPPDC iteration for IPP `p_star` in `iteration_year` ended acceptably.
 
-`best_gap` is the smallest lower-level duality gap recorded for this year. Its solution is the one
-saved in `ipp`, possibly from an earlier equilibrium iteration. `upper_model` is the last upper-level
+`saved` is the saved result (see `saved_result`), possibly from an earlier equilibrium iteration. `upper_model` is the last upper-level
 model solved, and `upper_level_ever_solved` says whether any upper-level solve in this call succeeded.
 
 - Best gap at or below `settings.preferred_duality_gap`: log at info level.
@@ -809,13 +789,14 @@ model solved, and `upper_level_ever_solved` says whether any upper-level solve i
 """
 function check_mppdc_result(
     upper_model,
-    best_gap,
+    saved,
     upper_level_ever_solved::Bool,
     settings::MPPDCSettings,
     p_star,
     iteration_year,
     export_file_path::AbstractString,
 )
+    best_gap = saved.gap
     preferred = settings.preferred_duality_gap
     acceptable = settings.acceptable_duality_gap
     label = "MPPDC problem for IPP $(p_star) in $(iteration_year)"
@@ -828,6 +809,10 @@ function check_mppdc_result(
         else
             @warn "$(label) accepted with duality gap $(best_gap), above preferred $(preferred) " *
                   "but within acceptable $(acceptable)."
+        end
+        if saved.used_fallback
+            @warn "The McCormick bounds of the $(label) came from a lower level that needed the " *
+                  "lower_only slacks, so its prices may reflect their costs."
         end
         if !upper_level_ever_solved
             @warn "The upper level of the $(label) did not solve in any of $(settings.max_iter) " *

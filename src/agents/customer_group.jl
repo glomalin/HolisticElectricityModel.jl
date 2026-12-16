@@ -178,6 +178,8 @@ mutable struct CustomerGroup <: AbstractCustomerGroup
     # Primal Variables
     x_DG_new::ParamArray
     x_DG_new_my::ParamArray    # Annual new DER build (not cumulative)
+    "The part of x_DG_new_my built as PV plus storage; the rest is standalone PV"
+    x_pv_stor_new_my::ParamArray
     x_green_sub::ParamArray
     x_green_sub_my::ParamArray
     x_green_sub_incremental_my::ParamArray
@@ -263,12 +265,6 @@ mutable struct CustomerGroup <: AbstractCustomerGroup
     "Per customer capital costs for standalone PV. Includes ITC."
     FinalCapEx_PVOnly_my::ParamArray
 
-    "Cumulative DER capacity, total PV and storage regardless of how they are grouped"
-    total_der_capacity_my_delay_update::ParamArray
-    "Cumulative PV only capacity"
-    total_pv_only_capacity_my_delay_update::ParamArray
-    "Cumulative PV plus Storage capacity"
-    total_pv_stor_capacity_my_delay_update::ParamArray
     "Big M Parameter"
     BIGM::ParamScalar{<:Integer}
 end
@@ -583,6 +579,7 @@ function CustomerGroup(input_dir::AbstractString, model_data::HEMData; id = DEFA
         
         initialize_param("x_DG_new", model_data.index_h, model_data.index_z, index_m, value = 0.0),
         initialize_param("x_DG_new_my", model_data.index_y, model_data.index_h, model_data.index_z, index_m, value = 0.0),
+        initialize_param("x_pv_stor_new_my", model_data.index_y, model_data.index_h, model_data.index_z, index_m, value = 0.0),
         initialize_param("x_green_sub", model_data.index_h, model_data.index_z, value = 10.0),
         initialize_param("x_green_sub_my", model_data.index_y, model_data.index_h, model_data.index_z, value = 100.0),
         initialize_param("x_green_sub_incremental_my", model_data.index_y, model_data.index_h, model_data.index_z, value = 0.0),
@@ -653,9 +650,6 @@ function CustomerGroup(input_dir::AbstractString, model_data::HEMData; id = DEFA
         initialize_param("NetProfit_PVOnly_my", model_data.index_y, model_data.index_z, model_data.index_h),
         initialize_param("FinalCapEx_PVStor_my", model_data.index_y, model_data.index_z, model_data.index_h),
         initialize_param("FinalCapEx_PVOnly_my", model_data.index_y, model_data.index_z, model_data.index_h),
-        initialize_param("total_der_capacity_my_delay_update",model_data.index_y, model_data.index_z, model_data.index_h, index_m),
-        initialize_param("total_pv_only_capacity_my_delay_update",model_data.index_y, model_data.index_z, model_data.index_h, index_m),
-        initialize_param("total_pv_stor_capacity_my_delay_update",model_data.index_y, model_data.index_z, model_data.index_h, index_m),
         ParamScalar("BIGM", 100),
     )
 
@@ -665,11 +659,8 @@ function CustomerGroup(input_dir::AbstractString, model_data::HEMData; id = DEFA
             for m in index_m
                 result.total_der_capacity_my(y, z, h, m, :) .= x_DG_E_my(y, h, z, m)
                 result.total_pv_stor_capacity_my(y, z, h, m, :) .= existing_pv_stor_capacity_my(y, h, z, m)
-                result.total_der_capacity_my_delay_update(y, z, h, m, :) .= x_DG_E_my(y, h, z, m)
-                result.total_pv_stor_capacity_my_delay_update(y, z, h, m, :) .= existing_pv_stor_capacity_my(y, h, z, m)
             end
             result.total_pv_only_capacity_my(y, z, h, :BTMPV, :) .= existing_pv_only_capacity_my(y, h, z, :BTMPV)
-            result.total_pv_only_capacity_my_delay_update(y, z, h, :BTMPV, :) .= existing_pv_only_capacity_my(y, h, z, :BTMPV)
         end
     end
 
@@ -677,39 +668,38 @@ function CustomerGroup(input_dir::AbstractString, model_data::HEMData; id = DEFA
 end
 
 """
-Calculates cumulative capacity for this year and future years if this technology was a build option.
+Record `customers.x_DG_new`, customer group `h`'s new DER in zone `z` in `reg_year`, built as PV
+plus storage (`pv_stor = true`) or standalone PV: in the annual builds (`x_DG_new_my`,
+`x_pv_stor_new_my`), and in the cumulative `total_*_capacity_my` from `reg_year` on.
+
+It replaces the year's builds recorded by an earlier equilibrium iteration, if any, so they are
+counted once however many iterations there are.
 """
-function update_total_capacity!(
-    total_capacity_my::ParamArray,
-    x_DG_new::ParamArray,
-    model_data::HEMData,
+function record_der_builds!(
+    customers,
+    model_data,
     reg_year::Integer,
-    z::Symbol, h::Symbol, m::Symbol)
-
-    for y in reg_year:model_data.year(last(model_data.index_y_fix))
-        total_capacity_my(Symbol(y), z, h, m, :) .+= x_DG_new(h, z, m)
-    end
-end
-
-
-function update_total_capacity_pv_stor_builds!(
-    customers::CustomerGroup,
-    model_data::HEMData,
-    reg_year::Integer,
-    z::Symbol, h::Symbol,
+    z::Symbol, h::Symbol;
+    pv_stor::Bool,
 )
-    for m in (:BTMStorage, :BTMPV)
-        update_total_capacity!(customers.total_pv_stor_capacity_my, customers.x_DG_new, model_data, reg_year, z, h, m)
-    end
-end
+    reg_year_index = Symbol(reg_year)
+    for m in customers.index_m
+        new = customers.x_DG_new(h, z, m)
+        new_pv_stor = pv_stor ? new : 0.0
+        change = new - customers.x_DG_new_my(reg_year_index, h, z, m)
+        change_pv_stor = new_pv_stor - customers.x_pv_stor_new_my(reg_year_index, h, z, m)
 
-function update_total_capacity_pv_only_builds!(
-    customers::CustomerGroup,
-    model_data::HEMData,
-    reg_year::Integer,
-    z::Symbol, h::Symbol,
-)
-    update_total_capacity!(customers.total_pv_only_capacity_my, customers.x_DG_new, model_data, reg_year, z, h, :BTMPV)
+        for y in reg_year:model_data.year(last(model_data.index_y_fix))
+            customers.total_der_capacity_my(Symbol(y), z, h, m, :) .+= change
+            customers.total_pv_stor_capacity_my(Symbol(y), z, h, m, :) .+= change_pv_stor
+            if m == :BTMPV
+                customers.total_pv_only_capacity_my(Symbol(y), z, h, m, :) .+= change - change_pv_stor
+            end
+        end
+        customers.x_DG_new_my(reg_year_index, h, z, m, :) .= new
+        customers.x_pv_stor_new_my(reg_year_index, h, z, m, :) .= new_pv_stor
+    end
+    return
 end
 
 get_id(x::CustomerGroup) = x.id

@@ -47,46 +47,89 @@ end
     @test ipp_options(dg_curtailment_cost = -1.0).mppdc.dg_curtailment_cost == -1.0
 end
 
-@testset "balance slacks: limits and modes" begin
-    # One zone and customer group. Hour t1 exports 5 MW and t2 imports 3 MW (eximport_my is net
-    # export). PV has availability 0.5, and 20 MW of it, from before the run, plus 10 MW adopted in
-    # each of 2021 and 2022. The DER aggregator dispatches a quarter of the PV; losses are 10%.
-    years = [Symbol("2021"), Symbol("2022")]
+"""
+One zone and customer group, as the IPP sees them when it solves 2022, before the customers and
+the DER aggregator have. Hour t1 exports 5 MW and t2 imports 3 MW. Losses are 10%. Values only
+the wrong year would give are different, or NaN.
+"""
+function one_zone_in_2022()
+    year(y) = parse(Int, string(y))
     z_h_map = HEM.DimensionSet{2}(
         "index_z_h_map", "", "", (HEM.Dimension("index_z", [:z1]), HEM.Dimension("index_h", [:h1])), [(:z1, :h1)],
     )
-    model_data = (index_y_fix = years, index_z_h_map = z_h_map, year = y -> parse(Int, string(y)))
-    ipp = (
-        eximport_my = (y, z, d, t) -> t == :t1 ? 5.0 : -3.0, rho_C_my = (p, j, z, d, t) -> 0.4, loss_dist = 0.1,
+    model_data = (index_y_fix = Symbol.(2020:2022), index_z_h_map = z_h_map, year = year)
+    # eximport_my is net export
+    ipp = (eximport_my = (y, z, d, t) -> t == :t1 ? 5.0 : -3.0, rho_C_my = (p, j, z, d, t) -> 0.4, loss_dist = 0.1)
+    customers = (
+        current_year = Symbol(2021),
+        index_m = [:BTMPV, :BTMStorage],
+        gamma = (z, h) -> 1.0,
+        d_my = (y, h, z, d, t) -> year(y) == 2022 ? 100.0 : 90.0,
+        rho_DG = (h, m, z, d, t) -> m == :BTMPV ? 0.5 : 0.0,
+        # existing PV goes from 20 to 32 MW in 2022; 6 MW were adopted in 2020 and 10 MW in 2021
+        x_DG_new_my = (y, h, z, m) -> Dict(2020 => 6.0, 2021 => 10.0, 2022 => 0.0)[year(y)],
+        # 2 of 2020's 6 MW and 4 of 2021's 10 MW came with storage
+        x_pv_stor_new_my = (y, h, z, m) -> Dict(2020 => 2.0, 2021 => 4.0, 2022 => NaN)[year(y)],
+        total_der_capacity_my = (y, z, h, m) -> Dict(2020 => 26.0, 2021 => 36.0, 2022 => 48.0)[year(y)],
+        total_pv_stor_capacity_my = (y, z, h, m) -> year(y) == 2021 ? 8.0 : 9.0,
     )
-    customers = (rho_DG = (h, m, z, d, t) -> 0.5, x_DG_new_my = (y, h, z, m) -> 10.0)
-    der_aggregator = (aggregation_level = (y, z) -> 0.25,)
-    green_developer = (index_j = [:wind], green_tech_buildout_my = (y, j, z, h) -> 50.0)
-    pv_capacity(y, z, h, m) = 20.0 + 10.0 * (model_data.year(y) - 2020)
-    slacks(with_lower_only; settings...) = HEM.balance_slacks(
-        MPPDCSettings(; settings...), ipp, model_data, customers, der_aggregator, green_developer,
-        (; dera_year = :unused); with_lower_only, der_capacity = pv_capacity, dg_year = identity,
-    )
-    limits(slacks, y) = Dict(s.name => isnothing(s.limit) ? nothing : [s.limit(y, :z1, :d1, t) for t in (:t1, :t2)] for s in slacks)
+    # dispatches a quarter of the 8 MW of PV that had storage in 2021
+    der_aggregator = (current_year = Symbol(2021), aggregation_level = (y, z) -> year(y) == 2021 ? 0.25 : NaN)
+    green_developer = (index_j = [:wind], green_tech_buildout_my = (y, j, z, h) -> year(y) == 2022 ? 0.0 : 50.0)
+    return (; ipp, model_data, customers, der_aggregator, green_developer)
+end
 
-    in_2022 = limits(slacks(true), years[2])
-    @test isnothing(in_2022[:lost_load])
-    @test in_2022[:curtail_exports] == [5.0, 0.0]
-    @test in_2022[:curtail_imports] == [0.0, 3.0]
-    @test in_2022[:curtail_green_tech] ≈ [40.0, 40.0]             # 0.4 * (50 + 50)
-    @test in_2022[:curtail_dg] ≈ fill(0.5 * 40 * 0.75 * 1.1, 2)
-    # only PV adopted from 2022 on
-    @test limits(slacks(true; dg_curtailable_from_year = 2022), years[2])[:curtail_dg] ≈ fill(0.5 * 10 * 0.75 * 1.1, 2)
-    @test limits(slacks(true; dg_curtailable_from_year = 2022), years[1])[:curtail_dg] == [0.0, 0.0]
+@testset "the lower level's retry tolerance is passed to the solver" begin
+    config = HEM.IPPGroupConfig(;
+        ipp_algorithm = "MPPDCMERTransStorage",
+        mppdc = MPPDCSettings(lower_retry_feasibility_tol = 1e-5),
+    )
+    for (solver, parameter) in [(:Gurobi, "FeasibilityTol"), (:Xpress, "FEASTOL")]
+        retry = IPPOptions(config, solver).solvers["solve_agent_problem_ipp_mppdc_mccormic_lower_presolve"]
+        @test (MOI.RawOptimizerAttribute(parameter) => 1e-5) in retry.attributes.params
+    end
+end
+
+@testset "net demand: the solve year's resources and all adoption so far" begin
+    (; ipp, model_data, customers, der_aggregator, green_developer) = one_zone_in_2022()
+    hour(t) = (Symbol(2022), :z1, :d1, t)
+
+    customer_load = 100 - 0.5 * (48 - 0.25 * 8) * 1.1
+    @test HEM.net_customer_load(ipp, model_data, customers, der_aggregator, hour(:t1)...) ≈ customer_load
+    # net exports add to it, and the output of 100 MW of green subscriptions meets some of it
+    demand(t) = HEM.net_demand(ipp, model_data, customers, der_aggregator, green_developer, hour(t)...)
+    @test demand(:t1) ≈ customer_load + 5 - 0.4 * 100
+    @test demand(:t2) ≈ customer_load - 3 - 0.4 * 100
+end
+
+@testset "balance slacks: limits and modes" begin
+    (; ipp, model_data, customers, der_aggregator, green_developer) = one_zone_in_2022()
+    slacks(with_lower_only; settings...) = HEM.balance_slacks(
+        MPPDCSettings(; settings...), ipp, model_data, customers, der_aggregator, green_developer; with_lower_only,
+    )
+    names(slacks) = [s.name for s in slacks]
+    limits(name; settings...) = [
+        only(s for s in slacks(true; settings...) if s.name == name).limit(Symbol(2022), :z1, :d1, t) for t in (:t1, :t2)
+    ]
+
+    # curtailment is limited to what net demand takes as injected
+    @test limits(:curtail_exports) == [5, 0]
+    @test limits(:curtail_imports) == [0, 3]
+    @test limits(:curtail_green_tech) ≈ fill(0.4 * 100, 2)
+    @test limits(:curtail_dg) ≈ fill(0.5 * (48 - 0.25 * 8) * 1.1, 2)
+    # only PV adopted from a given year on, also less what the aggregator dispatches
+    @test limits(:curtail_dg; dg_curtailable_from_year = 2021) ≈ fill(0.5 * (10 - 0.25 * 4) * 1.1, 2)
+    @test limits(:curtail_dg; dg_curtailable_from_year = 2000) ≈ fill(0.5 * (16 - 0.25 * 6) * 1.1, 2)
+    @test limits(:curtail_dg; dg_curtailable_from_year = 2022) == [0, 0]
 
     # lost load and undelivered exports add supply; curtailment removes it
     @test Dict(s.name => s.sign for s in slacks(true)) == Dict(
         :lost_load => 1, :curtail_exports => 1, :curtail_green_tech => -1, :curtail_imports => -1, :curtail_dg => -1,
     )
     # without the lower_only slacks, only green tech's is left by default
-    @test [s.name for s in slacks(false)] == [:curtail_green_tech]
-    @test [s.name for s in slacks(false; lost_load = "always", curtail_green_tech = "never")] == [:lost_load]
-    @test :curtail_green_tech ∉ [s.name for s in slacks(true; curtail_green_tech = "never")]
+    @test names(slacks(false)) == [:curtail_green_tech]
+    @test names(slacks(false; lost_load = "always", curtail_green_tech = "never")) == [:lost_load]
+    @test :curtail_green_tech ∉ names(slacks(true; curtail_green_tech = "never"))
 end
 
 @testset "balance slacks: solve_with_fallback" begin
@@ -179,20 +222,20 @@ end
         "balance_slack_my", dim("index_y", [y2021, y2022]), dim("index_balance_slack", copy(HEM.BALANCE_SLACK_NAMES)),
         dim("index_z", [:z1]), dim("index_d", [:d1]), dim("index_t", [:t1]),
     )
-    # a solved lower level built for the previous year (year_shift = -1), with 3 MWh of lost load
+    # a solved model with 3 MWh of lost load
     model = Model(HiGHS.Optimizer)
     set_silent(model)
-    @variable(model, 3 <= lost_load[[y2021], [:z1], [:d1], [:t1]] <= 3)
+    @variable(model, 3 <= lost_load[[y2022], [:z1], [:d1], [:t1]] <= 3)
     model.ext[:balance_slacks] = [HEM.BalanceSlack(:lost_load, "lower_only", 1.0, 1.0, nothing)]
     optimize!(model)
 
     saved = param()
-    HEM.save_balance_slacks!(saved, model, model_data, -1)
-    @test saved(y2022, :lost_load, :z1, :d1, :t1) == 3.0  # moved to the window's year
+    HEM.save_balance_slacks!(saved, model, model_data)
+    @test saved(y2022, :lost_load, :z1, :d1, :t1) == 3.0
     @test saved(y2022, :curtail_dg, :z1, :d1, :t1) == 0.0  # not in the model
     @test saved(y2021, :lost_load, :z1, :d1, :t1) == 0.0   # outside the window: untouched
 
-    HEM.save_balance_slacks!(saved, nothing, model_data, 0)
+    HEM.save_balance_slacks!(saved, nothing, model_data)
     @test saved(y2022, :lost_load, :z1, :d1, :t1) == 0.0
 end
 
@@ -241,11 +284,26 @@ end
     @test countlines(path) == n > 100
 end
 
+@testset "is_better_result" begin
+    normal(gap) = (; gap, used_fallback = false)
+    fallback(gap) = (; gap, used_fallback = true)
+    better(new, saved) = HEM.is_better_result(new, saved, 0.2)
+
+    # the smaller gap wins
+    @test better(normal(0.03), normal(0.04)) && !better(normal(0.04), normal(0.03))
+    @test better(fallback(0.03), fallback(0.04)) && !better(fallback(0.04), fallback(0.03))
+    # but not over a result whose lower level didn't need the lower_only slacks...
+    @test better(normal(0.1), fallback(0.03)) && !better(fallback(0.03), normal(0.1))
+    # ...unless that one's gap isn't acceptable (100 is the value before any result)
+    @test !better(normal(0.3), fallback(0.03)) && better(fallback(0.03), normal(0.3))
+    @test better(fallback(0.3), normal(100.0))
+end
+
 @testset "check_mppdc_result" begin
     settings = MPPDCSettings()
     out_dir = mktempdir()
-    check(model, gap, ever_solved) =
-        HEM.check_mppdc_result(model, gap, ever_solved, settings, :ipp1, Symbol("2025"), out_dir)
+    check(model, gap, ever_solved; used_fallback = false) =
+        HEM.check_mppdc_result(model, (; gap, used_fallback), ever_solved, settings, :ipp1, Symbol("2025"), out_dir)
 
     optimal = model_with_status(MOI.OPTIMAL)
     infeasible = model_with_status(MOI.INFEASIBLE_OR_UNBOUNDED)
@@ -258,6 +316,10 @@ end
     )
     @test_logs (:info, r"solved") (:warn, r"Keeping the results from the earlier equilibrium iteration") check(
         infeasible, 0.03, false,
+    )
+
+    @test_logs (:info, r"solved") (:warn, r"lower level that needed the lower_only slacks") check(
+        optimal, 0.03, true; used_fallback = true,
     )
 
     # gap too large, last solve optimal: error, no IIS

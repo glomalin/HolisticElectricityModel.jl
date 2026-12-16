@@ -17,8 +17,8 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | 1. Fix the failure path, add diagnostics and MPPDC settings | #68 | merged |
 | Flush each log message, so `run_hem.log` keeps up with the run | #74 | merged |
 | 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75, 2b: #78, 2c: #79 | 2a merged (integration check identical, job 20294776); 2b merged (integration check: same path, slightly different solutions, accepted; job 20298253); 2c merged (integration check identical, job 20358803) |
-| Lost load and curtailment in the dispatch both levels share | #80, in review | before the Years PR; changes results, so its own PR (step 3, item 2, moved earlier; see "Lost load and curtailment" below) |
-| Build every lower-level solve for the current window's years | not started | after the lost-load and curtailment PR; changes results (see "Years" below) |
+| Lost load and curtailment in the dispatch both levels share | #80, merged | before the Years PR; changes results, so its own PR (step 3, item 2, moved earlier; see "Lost load and curtailment" below) |
+| Build both levels from the same years and data | #81, in review | changes results from the second year on, as expected (integration runs: jobs 20379839, 20379840; see "Years" below) |
 | Best duality gap shared across IPPs and equilibrium iterations | #71 | after step 2; changes results, so its own PR |
 | 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
@@ -58,12 +58,34 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
   - `lower_primal_objective` and `lower_dual_objective` in the model file, used by the lower level's objective, the strong-duality constraint and `ipp_calc_duality_gap`, which wrote them out separately. p_star's dual × capacity terms are the McCormick variables in the constraint (`relaxed_products`) and the products themselves in the gap (`exact_products`). The upper-level and lower-dual LP files are byte-identical and the logged gaps unchanged; the lower level's objective has the same terms in a different order.
   - Each file ordered top-down: the solve file starts with `solve_agent_problem_ipp_cap`, then its helpers in call order; the model file goes McCormick terms, shared helpers, lower level, lower dual, upper level, each builder followed by its helpers in call order.
 
-**Years.** `ipp.current_year` is the first year of the window the IPP last finished an upper-level solve for. `lower_level_years` builds the lower level from it, so a new window's first lower-level solve is the previous year's problem: its load, DG, DER aggregation and fleet. Its duals are then shifted onto the current years. Every later solve in the window uses the current years. Scenario-3's 2027 lower-level IIS is in fact a 2026 problem. 2b and 2c make this explicit without changing it. Then a PR builds every lower-level solve for the current window, with a regression comparison, before #71. It should also settle:
+### Years
 
-- **Capacity counting.** The lower level subtracts every planned retirement since the run's first year (`sum_since_run_start` of `x_R_my`); the upper level subtracts retirements within the window plus `x_R_cumu`, the realized retirements before it, which `update_cumulative!` caps at existing capacity. Check that these agree and, if they do, have the lower level use the upper level's `planned_capacity_*` helpers, dropping `sum_since_run_start` (#78 review).
-- **DG capacity.** The supply-demand balance takes `customers.total_der_capacity_my_delay_update(y, …)` in the lower level, refreshed at the start of each IPP solve, and `customers.total_der_capacity_my(cust_year, …)` in the upper level for every year of the window. The comment at the start of `solve_agent_problem_ipp_cap` notes that `total_pv_stor_capacity_my`, used by both levels for aggregated BTM PV and storage, has no delayed copy (#79 review). Use one source per year. Also check `update_total_capacity!`: it adds `x_DG_new` (`.+=`) on every call, so with `max_iterations > 1` the customers' and the IPP's totals would seem to count a year's adoption once per equilibrium iteration.
-- **DER capacities set by mutation.** `set_der_capacity_years!` passes a year by overwriting state: `ipp1`'s DER aggregator storage and PV capacity in `x_stor_E_my`/`x_E_my`, and `customers.rho_DG` for BTM storage, which the regulator and customer adoption also read. It sets the previous year's before the loop and the current year's after each lower-level solve. But `lower_level_years` picks the current years when `ipp.current_year` is already the current window (a later equilibrium iteration), so the two can disagree in that solve. The comments there ("Only update here on first year? Or find a better place to initialize?", "Only update in customers") point the same way (#79 review). Have the builders read each year's values directly (`rho_DG_my`, `dera_stor_my`, `dera_pv_my`), and leave `customers.rho_DG` to the customers.
-- **A feasible lower level.** The lower level can't change capacity, so the current year's net load may not fit the fleet it's given, whether short or, as in scenario-3, in surplus. Lost load and curtailment in the lower level (step 3, item 2) make it always solvable. Decided (#79 review): they come first, in their own PR, so each change in results is measured on its own.
+Decided 2026-12-15, in its own PR stacked on #80. The rule: **both levels use the solve year's data** (load, existing generation, storage and DG, costs and tax credits) **plus all adoption and builds known so far.** The IPP solves first each year, so in the first equilibrium iteration that is customers' adoption and the DER aggregator's and green developer's decisions through the previous year.
+
+Because the upper level repeats the lower level's primal and dual constraints, the lower level's solution, with the IPP's current plan, then satisfies the upper level's dispatch, dual-feasibility, strong-duality and McCormick constraints, whatever the window size. The capacity-market and RPS constraints, or `lower_only` slacks the lower level needed, can still get in the way.
+
+Before this PR:
+- A window's first lower-level solve was the previous year's problem, and its duals were shifted onto the current years. Scenario-3's 2027 lower-level IIS is in fact a 2026 problem. This dates from 54a63ea ("resolve lower level infeasibility"); the fallback slacks now cover that case.
+- The upper level took all customer DG from the previous year, including existing DG. In the BA-level data existing PV goes from 5,332 MW in 2021 to 7,567 MW in 2022, so the 2022 upper level, and its capacity-market net load, missed about 2,235 MW. Later lower-level solves in the same window did include it.
+
+**A short case of #62.** The BA-level WM case with every slack `always` (job 20374749) fails in 2023: the upper level is infeasible in all 10 iterations, with the same 13-constraint IIS as the `max_build = 5000` runs below. The bounds came from the 2022 lower level. New PV earns no tax credit in 2022 and \$15.66/MWh in 2023, so in one night hour (weight 52) its 2023 dual must be at least 814 more than the price dual. Its 2022 dual was 0, which makes the window `[0, 100]` whatever the bound size, and retries reused the same duals. A 2023 lower level's duals already reflect the credit. Rebuilding that 2023 problem from the run's saved 2021-2022 results with this PR's code gives that dual the window [752, 1396] instead, and the upper level is feasible with no new builds or retirements, at a duality gap of zero to rounding.
+
+What changes:
+- The lower level is always built for the current window. `lower_level_years` and the year shift are gone.
+- `net_customer_load` and `net_demand` replace five copies of the DG and green-subscription terms, so the levels can't differ in them.
+- DG that the DER aggregator dispatches is taken out of customers' DG using the aggregator's last solved year for both the share and the storage it's a share of, to match the capacity it gave the IPP.
+- `set_der_capacity_years!` is gone: with one year in use, it only rewrote values the customers and the aggregator had already set. So are the delayed copies of DG capacity (`total_*_delay_update`).
+- Both levels count capacity with `planned_capacity_*`. The lower level's own sums differed only in not capping past retirements at existing capacity.
+- `record_der_builds!` counts a year's DG adoption once. Before, each equilibrium iteration added it again to the cumulative totals, which affected VIU and WM, but only with `max_iterations > 1`.
+
+**Bounds from a lower level short of capacity.** With the years aligned, a year's first lower level has that year's load and the fleet left by the IPP's earlier retirements, so it can be short and need the `lower_only` slacks. Their costs then set its prices, and the McCormick bounds keep the upper level's prices near them although it has no shortage. In the integration run of 040f8a4 (job 20377782), undelivered exports in two 2022 time slots gave LMPs of up to \$1,282 and about \$144 million of extra revenue. So:
+- the iteration doesn't stop on a result with such bounds, whatever its gap; it solves the lower level again with the IPP's new plan, which has enough capacity;
+- a result without such bounds, if its gap is acceptable, replaces one with them, even if its gap is larger;
+- the lower level's retry solve has a feasibility tolerance of 1e-4 (`mppdc.lower_retry_feasibility_tol`), since the new plan can be short by rounding (about 2e-6 MW in the small WM test case), which would bring the slacks back.
+
+Integration runs of b2fa95f, which has these rules:
+- **BA-level WM and VIU (job 20379839), against d3f7f1e.** VIU is identical. WM's gaps are 1.74%, 3.06% and 2.27% (before: 1.74%, 3.63%, 2.29%). The first lower level of 2022 and of 2023 needs the slacks, the second doesn't. The highest 2022 LMP is \$135, in one step where a \$117/MWh unit has to run. The revenue requirement changes by -1.8% in 2022 and +1.5% in 2023.
+- **WM with supply choice (job 20379840), against a9d3de5.** Same pattern: gaps of 1.74%, 3.47% and 2.29% (before: 1.74%, 3.62%, 2.06%), and a revenue requirement change of -1.0% and +0.3%.
 
 ### Lost load and curtailment
 
@@ -73,7 +95,7 @@ Decided in the #79 review (2026-12-14): its own PR, stacked on 2c, before the Ye
 - **Curtailment** removes supply, each source at its own cost and up to what that source injects:
   - green-tech subscription output (default \$20/MWh, above the production tax credits, so IPP generation backs down first);
   - imports, the negative part of `eximport_my` (default \$20/MWh, above the production tax credits);
-  - customer PV, less the share the DER aggregator dispatches (default \$150/MWh, a typical retail price). With `dg_curtailable_from_year` set, only PV adopted from that year on counts, as under a policy requiring new systems to be curtailable.
+  - customer PV, less the share the DER aggregator dispatches (default \$150/MWh, a typical retail price). With `dg_curtailable_from_year` set, only PV adopted in the run from that year on counts (not the input data's existing PV), as under a policy requiring new systems to be curtailable; the aggregator's share of that PV is taken out too.
 
 Each slack has a mode in `MPPDCSettings`:
 - `never`;
@@ -153,7 +175,7 @@ Changes to consider, in order:
    - Retiring model-built capacity: #70.
    - Curtailment goes in the dispatch builder 2b shares between the levels, with its dual in the upper level's dual-feasibility constraints.
    - Also allow unserved load at a configurable value of lost load, even though no IIS so far shows a shortfall.
-   - Curtailment and lost load are done first, in their own PR before the Years PR (see "Years").
+   - Curtailment and lost load are done first, in their own PR before the Years PR.
 3. When the upper level stays infeasible, reset to wide bounds instead of reusing stale ones.
 4. Gurobi `NumericFocus` and scaling settings for the MPPDC solves; coefficients reached about 1e15 in #62.
 5. Only if needed: bound the duals using the lower-level dual problem, e.g. an interior (barrier) solution, or optimization-based bound tightening.

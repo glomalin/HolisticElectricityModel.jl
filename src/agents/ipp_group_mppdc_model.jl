@@ -75,11 +75,11 @@ sum_since_run_start(param, model_data, y, idx...) =
 "Every IPP but `p_star`, for sums over the other IPPs (pass `init = 0.0`: with one IPP there are none)."
 other_ipps(ipp, p_star) = filter(!=(p_star), ipp.index_p.elements)
 
-# IPP p's capacity in year y as the upper level counts it, from the IPP's current plan (x_R_my,
-# x_C_my, ...) rather than the upper level's variables: existing capacity less the retirements
-# before the window (x_R_cumu) and those planned within it up to y, and new capacity built before
-# the window (x_C_cumu) plus that planned within it. p_star's own capacity, as variables, is the
-# capacity_E, capacity_C, ... expressions in ipp_cap_upper.
+# IPP p's capacity in year y, from the IPP's current plan (x_R_my, x_C_my, ...): existing capacity
+# less the retirements before the window (x_R_cumu) and those planned within it up to y, and new
+# capacity built before the window (x_C_cumu) plus that planned within it. The lower level uses it
+# for every IPP. The upper level uses it for every IPP but p_star, whose capacity is the same sum
+# with its variables in place of the plan (the capacity_E, capacity_C, ... expressions).
 planned_capacity_E(ipp, model_data, y, p, k, z) =
     ipp.x_E_my(p, z, k) - sum_over_window(ipp.x_R_my, model_data, y, p, k, z) - ipp.x_R_cumu(p, k, z)
 planned_capacity_C(ipp, model_data, y, p, k, z) =
@@ -92,6 +92,46 @@ planned_capacity_stor_C(ipp, model_data, y, p, s, z) =
 "Green-technology capacity `j` subscribed by customers `h` in zone `z`, built from the run's first year through `y`."
 green_subscription_capacity(green_developer, model_data, y, j, z, h) =
     sum_since_run_start(green_developer.green_tech_buildout_my, model_data, y, j, z, h)
+
+"""
+Customers' load in zone `z` less their DG, in hour (`y`, `d`, `t`): year `y`'s load and existing
+DG, plus all the DG adopted up to the customers' last solve (`total_der_capacity_my`).
+
+DG that the DER aggregator dispatches is an IPP resource, so it's taken out of the customers' DG:
+the share, and the PV and storage it's a share of, are from the aggregator's last solve, as are
+the capacities it gave the IPP (`x_E_my`, `x_stor_E_my`). The IPP solves first each year, so those
+last solves are the previous year's in the first equilibrium iteration.
+"""
+function net_customer_load(ipp, model_data, customers, der_aggregator, y, z, d, t)
+    in_zone = [h for (zone, h) in model_data.index_z_h_map if zone == z]
+    dera_year = der_aggregator.current_year
+    load = sum(customers.gamma(z, h) * customers.d_my(y, h, z, d, t) for h in in_zone)
+    dg = sum(
+        customers.rho_DG(h, m, z, d, t) * customers.total_der_capacity_my(y, z, h, m)
+        for h in in_zone, m in customers.index_m
+    )
+    aggregated_dg = sum(
+        customers.rho_DG(h, m, z, d, t) * der_aggregator.aggregation_level(dera_year, z) *
+        customers.total_pv_stor_capacity_my(dera_year, z, h, m)
+        for h in in_zone, m in (:BTMStorage, :BTMPV)
+    )
+    return load - (dg - aggregated_dg) * (1 + ipp.loss_dist)
+end
+
+"""
+The demand the IPPs' dispatch and the balance slacks have to meet in zone `z` and hour (`y`,
+`d`, `t`): `net_customer_load` plus net exports, less green-technology subscriptions' output. It
+is the constant in the supply-demand balance, and so the coefficient of the balance's dual, `miu`.
+"""
+function net_demand(ipp, model_data, customers, der_aggregator, green_developer, y, z, d, t)
+    green_output = sum(
+        ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
+        for j in green_developer.index_j, (zone, h) in model_data.index_z_h_map if zone == z;
+        init = 0.0,
+    )
+    return net_customer_load(ipp, model_data, customers, der_aggregator, y, z, d, t) +
+           ipp.eximport_my(y, z, d, t) - green_output
+end
 
 # ---- Supply-demand balance slacks ----
 
@@ -121,29 +161,38 @@ in_model(slack::BalanceSlack, with_lower_only::Bool) =
     slack.mode == "always" || (with_lower_only && slack.mode == "lower_only")
 
 """
-A model's balance slacks, from `settings` (`MPPDCSettings`): the `always` ones and, if
-`with_lower_only`, the `lower_only` ones. They are built for `years` (as from
-`lower_level_years`; only `dera_year` is used here: DG that the DER aggregator dispatches isn't
-curtailed). `der_capacity(y, z, h, m)` and
-`dg_year(y)` are the level's customer DG capacity, as `add_dispatch_constraints!` takes it,
-and the year it's counted in; the two levels count it differently until the Years PR settles
-it (see the plan's "Years" note).
+Customer PV (MW) that can be curtailed in year `y`: all of it or, if `from_year` is set, what
+customers adopted in the run from that year on. Either way, less the part the DER aggregator
+dispatches, which as in `net_customer_load` is a share of the PV with storage, both from the
+aggregator's last solve.
 """
-function balance_slacks(
-    settings, ipp, model_data, customers, der_aggregator, green_developer, years;
-    with_lower_only, der_capacity, dg_year,
-)
-    (; dera_year) = years
-    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
-    first_year = model_data.year(first(model_data.index_y_fix))
-    from_year = settings.dg_curtailable_from_year
-    # Customer PV capacity that can be curtailed: all of it, or that adopted from `from_year` on.
-    curtailable_pv(y, z, h) =
-        isnothing(from_year) || from_year <= first_year ? der_capacity(y, z, h, :BTMPV) :
-        sum(
-            (customers.x_DG_new_my(Symbol(yr), h, z, :BTMPV) for yr in from_year:model_data.year(dg_year(y)));
+function curtailable_customer_pv(from_year, model_data, customers, der_aggregator, y, z, h)
+    dera_year = der_aggregator.current_year
+    if isnothing(from_year)
+        pv = customers.total_der_capacity_my(y, z, h, :BTMPV)
+        pv_with_storage = customers.total_pv_stor_capacity_my(dera_year, z, h, :BTMPV)
+    else
+        adopted(builds, through) = sum(
+            builds(yr, h, z, :BTMPV) for yr in model_data.index_y_fix
+            if from_year <= model_data.year(yr) <= model_data.year(through);
             init = 0.0,
         )
+        pv = adopted(customers.x_DG_new_my, y)
+        pv_with_storage = adopted(customers.x_pv_stor_new_my, dera_year)
+    end
+    return pv - der_aggregator.aggregation_level(dera_year, z) * pv_with_storage
+end
+
+"""
+A model's balance slacks, from `settings` (`MPPDCSettings`): the `always` ones and, if
+`with_lower_only`, the `lower_only` ones, for a lower level that is infeasible without them (see
+`solve_lower_level!`). The curtailment limits are the injections in `net_demand`; DG that the DER
+aggregator dispatches isn't in them.
+"""
+function balance_slacks(
+    settings, ipp, model_data, customers, der_aggregator, green_developer; with_lower_only,
+)
+    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
     slacks = [
         BalanceSlack(:lost_load, settings.lost_load, 1.0, settings.value_of_lost_load, nothing),
         # eximport_my is net export: exports are its positive part, imports its negative part
@@ -167,35 +216,16 @@ function balance_slacks(
             :curtail_dg, settings.curtail_dg, -1.0, settings.dg_curtailment_cost,
             (y, z, d, t) -> max(
                 0.0,
-                sum(customers.rho_DG(h, :BTMPV, z, d, t) * curtailable_pv(y, z, h) for h in z_to_h_dict[z]; init = 0.0) *
-                (1 - der_aggregator.aggregation_level(dera_year, z)) * (1 + ipp.loss_dist),
+                (1 + ipp.loss_dist) * sum(
+                    customers.rho_DG(h, :BTMPV, z, d, t) * curtailable_customer_pv(
+                        settings.dg_curtailable_from_year, model_data, customers, der_aggregator, y, z, h,
+                    ) for h in z_to_h_dict[z];
+                    init = 0.0,
+                ),
             ),
         ),
     ]
     return [s for s in slacks if in_model(s, with_lower_only)]
-end
-
-"""
-The lower level's balance slacks (see `balance_slacks`), for the lower level and its
-hand-written dual, built for `years` (see `lower_level_years`). `with_lower_only` is for a lower
-level that is infeasible without the `lower_only` slacks (see `solve_lower_level!`).
-"""
-lower_level_balance_slacks(
-    settings, ipp, model_data, customers, der_aggregator, green_developer, years; with_lower_only,
-) =
-    balance_slacks(
-        settings, ipp, model_data, customers, der_aggregator, green_developer, years;
-        with_lower_only, der_capacity = (y, z, h, m) -> customers.total_der_capacity_my_delay_update(y, z, h, m), dg_year = y -> y,
-    )
-
-"The upper level's balance slacks (see `balance_slacks`), for the customers' and DER aggregator's current years."
-function upper_level_balance_slacks(settings, ipp, model_data, customers, der_aggregator, green_developer)
-    cust_year = customers.current_year
-    dera_year = der_aggregator.current_year
-    return balance_slacks(
-        settings, ipp, model_data, customers, der_aggregator, green_developer, (; cust_year, dera_year);
-        with_lower_only = false, der_capacity = (y, z, h, m) -> customers.total_der_capacity_my(cust_year, z, h, m), dg_year = y -> cust_year,
-    )
 end
 
 """
@@ -293,40 +323,22 @@ end
 # ---- Lower level ----
 
 """
-The years a lower-level model is built for, as a named tuple:
+The lower level: the dispatch of the IPPs' currently planned capacity (`planned_capacity_*`) over
+the window's years, with the balance `slacks` (see `balance_slacks`). Its duals set the bounds of
+the McCormick-envelope relaxation.
 
-- `index_y`: the `window_length` years starting at `ipp.current_year`. In a window's first
-  lower-level solve that is still the previous window's year, so the solve is the previous
-  year's problem.
-- `cust_year`, `dera_year`: the customers' and DER aggregator's years whose data the model
-  uses: their previous years if `index_y` isn't the current window, else their current years.
-- `year_shift`: how many years `index_y` is from the current window. The lower level's duals
-  are shifted by it to the current years (see `lower_level_duals`).
-"""
-function lower_level_years(ipp, model_data, window_length, customers, der_aggregator)
-    current_year, _ = get_current_year(ipp, model_data)
-    index_y = [Symbol(Int(yr)) for yr in current_year:(current_year + window_length - 1)]
-    if index_y != model_data.index_y.elements
-        cust_year = customers.previous_year
-        dera_year = der_aggregator.previous_year
-    else
-        cust_year = customers.current_year
-        dera_year = der_aggregator.current_year
-    end
-    year_shift = current_year - model_data.year(first(model_data.index_y))
-    return (; index_y, cust_year, dera_year, year_shift)
-end
-
-"""
-The lower level for `years` (see `lower_level_years`), with the balance `slacks` (see
-`lower_level_balance_slacks`). Its duals set the bounds of the McCormick-envelope relaxation.
+The upper level repeats this problem's primal and dual constraints, so both must be built from
+the same years and data. Then the lower level's solution, with p_star's capacity as planned,
+satisfies the upper level's dispatch, dual-feasibility, strong-duality and McCormick constraints,
+whatever the size of the McCormick windows (unless it needed `lower_only` slacks, which the upper
+level doesn't have).
 """
 function ipp_cap_lower(
-    ipp, ipp_opts, model_data, delta_t, years, slacks,
+    ipp, ipp_opts, model_data, delta_t, slacks,
     customers, der_aggregator, green_developer, solver
 )
     MPPDCMER_lower = get_new_jump_model(solver)
-    (; index_y, cust_year, dera_year) = years
+    index_y = model_data.index_y
 
     # Variables
     @variable(
@@ -372,7 +384,6 @@ function ipp_cap_lower(
     MPPDCMER_lower.ext[:balance_slacks] = slacks
     add_dispatch_constraints!(
         MPPDCMER_lower, ipp, model_data, index_y, vars, dispatch_limits,
-        (y, z, h, m) -> customers.total_der_capacity_my_delay_update(y, z, h, m), cust_year, dera_year,
         customers, der_aggregator, green_developer, delta_t; name_suffix = "_lower", slacks,
     )
 
@@ -408,26 +419,16 @@ function lower_primal_objective(model, ipp, model_data, delta_t, y_E, y_C, slack
     )
 end
 
-# IPP p's capacity in year y as the lower level counts it: existing capacity less every planned
-# retirement since the run's first year, and every planned build since then. This differs from
-# planned_capacity_* (see the "Years" note in docs/plans/issue-62.md).
-lower_capacity_E(ipp, model_data, y, p, k, z) =
-    ipp.x_E_my(p, z, k) - sum_since_run_start(ipp.x_R_my, model_data, y, p, k, z)
-lower_capacity_C(ipp, model_data, y, p, k, z) = sum_since_run_start(ipp.x_C_my, model_data, y, p, k, z)
-lower_capacity_stor_E(ipp, model_data, y, p, s, z) =
-    ipp.x_stor_E_my(p, z, s) - sum_since_run_start(ipp.x_stor_R_my, model_data, y, p, s, z)
-lower_capacity_stor_C(ipp, model_data, y, p, s, z) = sum_since_run_start(ipp.x_stor_C_my, model_data, y, p, s, z)
-
 """
 The lower level's limits on dispatch, as `add_dispatch_constraints!` takes them: available
 generation (capacity times availability, at least 0 to absorb rounding) and storage power
 capacity. Also used for the same terms of the hand-written lower-level dual.
 """
 lower_level_dispatch_limits(ipp, model_data) = (
-    available_gen_E = (y, p, k, z, d, t) -> max(0.0, ipp.rho_E_my(p, k, z, d, t) * (lower_capacity_E(ipp, model_data, y, p, k, z))),
-    available_gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) * (lower_capacity_C(ipp, model_data, y, p, k, z)),
-    stor_capacity_E = (y, p, s, z) -> lower_capacity_stor_E(ipp, model_data, y, p, s, z),
-    stor_capacity_C = (y, p, s, z) -> lower_capacity_stor_C(ipp, model_data, y, p, s, z),
+    available_gen_E = (y, p, k, z, d, t) -> max(0.0, ipp.rho_E_my(p, k, z, d, t) * (planned_capacity_E(ipp, model_data, y, p, k, z))),
+    available_gen_C = (y, p, k, z, d, t) -> ipp.rho_C_my(p, k, z, d, t) * (planned_capacity_C(ipp, model_data, y, p, k, z)),
+    stor_capacity_E = (y, p, s, z) -> planned_capacity_stor_E(ipp, model_data, y, p, s, z),
+    stor_capacity_C = (y, p, s, z) -> planned_capacity_stor_C(ipp, model_data, y, p, s, z),
 )
 
 """
@@ -444,23 +445,18 @@ copies can't drift apart. They differ only in their inputs:
     `stor_capacity_C(y, p, s, z)` are the storage power capacities, from which the energy,
     charge and discharge limits follow. In the lower level these are numbers;
     in the upper level they are p_star's capacity expressions and the other IPPs' numbers.
-  - `der_capacity(y, z, h, m)`: customers' DG capacity in year `y`.
-  - `cust_year`, `dera_year`: the customer and DER aggregator years for the aggregated BTM PV and
-    storage.
-
   - `slacks`: the balance slacks (lost load and curtailment, see `BalanceSlack`) in this model.
 
 Each limit is written `limit - use >= 0`, the sense the McCormick terms' lower-level duals assume.
 """
 function add_dispatch_constraints!(
-    model, ipp, model_data, years, vars, dispatch_limits, der_capacity, cust_year, dera_year,
+    model, ipp, model_data, years, vars, dispatch_limits,
     customers, der_aggregator, green_developer, delta_t; name_suffix, slacks = BalanceSlack[],
 )
     (; y_E, y_C, flow) = vars
     index_z = model_data.index_z
     index_d = model_data.index_d
     index_t = model_data.index_t
-    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
     name(base) = Symbol("Eq_primal_feasible_", base, name_suffix)
     # the time step before t (within a representative day)
     prev_t(t) = index_t.elements[findall(x -> x == (model_data.time(t) - delta_t), model_data.time.values)][1]
@@ -478,28 +474,7 @@ function add_dispatch_constraints!(
             # battery charge
             sum(vars.charge_E[y, p, s, z, d, t] for s in ipp.index_stor_existing, p in ipp.index_p) -
             sum(vars.charge_C[y, p, s, z, d, t] for s in ipp.index_stor_new, p in ipp.index_p) -
-            # demand at time t
-            sum(customers.gamma(z, h) * customers.d_my(y, h, z, d, t) for h in z_to_h_dict[z]) -
-            ipp.eximport_my(y, z, d, t) +
-            # total DG generation at time t
-            sum(
-                customers.rho_DG(h, m, z, d, t) * der_capacity(y, z, h, m) for
-                h in z_to_h_dict[z], m in customers.index_m
-            ) * (1 + ipp.loss_dist) -
-            # remove aggregated behind-the-meter pv/storage generation/consumption since they're
-            # front-of-the-meter now. total_pv_stor_capacity_my should also be a delayed update
-            # (see der_capacity), but as long as the initial capacity does not change from year to
-            # year over the simulation period this is fine.
-            sum(
-                customers.rho_DG(h, m, z, d, t) * der_aggregator.aggregation_level(dera_year, z) *
-                customers.total_pv_stor_capacity_my(cust_year, z, h, m)
-                for h in z_to_h_dict[z], m in (:BTMStorage, :BTMPV)
-            ) * (1 + ipp.loss_dist) +
-            # green technology subscription at time t
-            sum(
-                ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
-                for j in green_developer.index_j, h in z_to_h_dict[z]
-            )
+            net_demand(ipp, model_data, customers, der_aggregator, green_developer, y, z, d, t)
         end
 
     slack_supply = add_balance_slacks!(model, slacks, years, model_data; name_suffix)
@@ -628,15 +603,15 @@ end
 """
 The dual of the lower-level problem, written out by hand. It is not part of the MPPDC iteration:
 it is solved only with `mppdc.check_lower_dual`, to check that its objective equals the lower
-level's (see `check_lower_level_dual`), so it takes the same `years` and `slacks` as that lower
-level. That checks the same dual algebra as the upper level's dual-feasibility constraints.
+level's (see `check_lower_level_dual`), so it takes the same `slacks` as that lower level. That
+checks the same dual algebra as the upper level's dual-feasibility constraints.
 """
 function ipp_cap_lower_dual(
-    ipp, ipp_opts, model_data, delta_t, years, slacks,
+    ipp, ipp_opts, model_data, delta_t, slacks,
     customers, der_aggregator, green_developer, solver
 )
     MPPDCMER_lower_dual = get_new_jump_model(solver)
-    (; index_y, cust_year, dera_year) = years
+    index_y = model_data.index_y
 
     # Variables
     @variable(
@@ -720,33 +695,14 @@ function ipp_cap_lower_dual(
     # the balance slacks' duals and dual-feasibility constraints
     add_balance_slack_duals!(MPPDCMER_lower_dual, slacks, index_y, model_data, delta_t, miu_lower; name_suffix = "_lower")
 
-    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
 
     # Objective
     dispatch_limits = lower_level_dispatch_limits(ipp, model_data)
     objective_function_lower_dual = begin
         sum(
             sum(
-                miu_lower[y, z, d, t] * (
-                    sum(
-                        customers.gamma(z, h) * customers.d_my(y, h, z, d, t) for h in z_to_h_dict[z]
-                    ) + ipp.eximport_my(y, z, d, t) -
-                    # total DG generation at time t
-                    sum(
-                        customers.rho_DG(h, m, z, d, t) * customers.total_der_capacity_my_delay_update(y, z, h, m) for
-                        h in z_to_h_dict[z], m in customers.index_m
-                    ) * (1 + ipp.loss_dist) +
-                    # remove aggregated behind-the-meter pv/storage generation/consumption since they're front-of-the-meter now
-                    sum(
-                        customers.rho_DG(h, m, z, d, t) * der_aggregator.aggregation_level(dera_year, z) * 
-                        customers.total_pv_stor_capacity_my(cust_year, z, h, m) for h in z_to_h_dict[z], m in (:BTMStorage, :BTMPV)
-                    ) * (1 + ipp.loss_dist) -
-                    # green technology subscription at time t
-                    sum(
-                        ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
-                        for j in green_developer.index_j, h in z_to_h_dict[z]
-                    )
-                ) for z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                miu_lower[y, z, d, t] * net_demand(ipp, model_data, customers, der_aggregator, green_developer, y, z, d, t)
+                for z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
             ) - 
             (
                 sum(
@@ -992,29 +948,26 @@ The upper-level (MPPDC) WMDER_IPP for IPP `p_star`: its capacity decisions, the 
 and dual constraints with strong duality, McCormick envelopes for the bilinear dual × capacity
 terms, and the capacity-market and RPS constraints. `mcbnds` holds the dual windows from the
 last lower-level solve, by McCormick term; `slacks` are the balance slacks (see
-`upper_level_balance_slacks`).
+`balance_slacks`).
 """
 function ipp_cap_upper(
     mcbnds, slacks, ipp, ipp_opts, p_star, model_data, delta_t,
     regulator, customers, der_aggregator, green_developer;
     max_build=500.0, constraint_scaling = 1.0
 )
-    cust_year = customers.current_year
-    dera_year = der_aggregator.current_year
-
     WMDER_IPP = get_new_jump_model(ipp_opts.solvers["solve_agent_problem_ipp_mppdc"])
 
     capacity_bounds = cumulative_capacity_bounds(ipp, p_star, model_data, max_build)
     add_upper_variables!(WMDER_IPP, ipp, p_star, model_data, capacity_bounds)
-    set_upper_parameters!(ipp, model_data, regulator, customers, der_aggregator, cust_year, dera_year)
+    set_upper_parameters!(ipp, model_data, regulator, customers, der_aggregator)
     WMDER_IPP.ext[:balance_slacks] = slacks
     add_retirement_limits!(WMDER_IPP, ipp, model_data)
     add_dual_feasibility!(WMDER_IPP, ipp, model_data, delta_t)
     add_balance_slack_duals!(WMDER_IPP, slacks, model_data.index_y, model_data, delta_t, WMDER_IPP[:miu]; name_suffix = "")
     add_upper_primal_feasibility!(
-        WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year, slacks,
+        WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, slacks,
     )
-    add_strong_duality!(WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year, slacks)
+    add_strong_duality!(WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, slacks)
     add_capacity_linking!(WMDER_IPP, ipp, model_data)
     # McCormick-envelope relaxation
     for term in MCCORMICK_TERMS
@@ -1028,7 +981,7 @@ function ipp_cap_upper(
     # The objective comes last: it uses the balance slacks and their duals, added above.
     @objective(
         WMDER_IPP, Max,
-        upper_objective(WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year, slacks),
+        upper_objective(WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, slacks),
     )
 
     return WMDER_IPP
@@ -1360,7 +1313,7 @@ load and its peak (`Net_Load_my`, `Max_Net_Load_my`, `Max_Net_Load_my_dict`), th
 reserve requirement, and the capacity-market demand curve (`Capacity_slope_my`,
 `Capacity_intercept_my`).
 """
-function set_upper_parameters!(ipp, model_data, regulator, customers, der_aggregator, cust_year, dera_year)
+function set_upper_parameters!(ipp, model_data, regulator, customers, der_aggregator)
     for p in ipp.index_p
         for y in model_data.index_y
             if y == last(model_data.index_y.elements)
@@ -1371,23 +1324,12 @@ function set_upper_parameters!(ipp, model_data, regulator, customers, der_aggreg
         end
     end
 
-    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
 
     # adding capacity market parameters
     fill!(ipp.Net_Load_my, NaN)
     for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
         ipp.Net_Load_my(y, z, d, t, :) .=
-            sum(customers.gamma(z, h) * customers.d_my(y, h, z, d, t) for h in z_to_h_dict[z]) - 
-            # total DG generation at time t
-            sum(
-                customers.rho_DG(h, m, z, d, t) * customers.total_der_capacity_my(cust_year, z, h, m) for
-                h in z_to_h_dict[z], m in customers.index_m
-            ) * (1 + ipp.loss_dist) +
-            # remove aggregated behind-the-meter pv/storage generation/consumption since they're front-of-the-meter now
-            sum(
-                customers.rho_DG(h, m, z, d, t) * der_aggregator.aggregation_level(dera_year, z) *
-                customers.total_pv_stor_capacity_my(cust_year, z, h, m) for h in z_to_h_dict[z], m in (:BTMStorage, :BTMPV)
-            ) * (1 + ipp.loss_dist)
+            net_customer_load(ipp, model_data, customers, der_aggregator, y, z, d, t)
     end
     fill!(ipp.Max_Net_Load_my, NaN)
     Max_Net_Load_my_dict = Dict()
@@ -1424,13 +1366,12 @@ end
 p_star's objective: capacity-market revenue less fixed costs, plus energy-market profit written
 through the lower level's duals (strong duality), over the window's years.
 """
-function upper_objective(WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year, slacks)
+function upper_objective(WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, slacks)
     (;
         y_E, y_C, x_C, x_stor_C, x_R_in_window, x_stor_R_in_window, miu, eta, lambda,
         iota_min, iota_max, theta_E_energy, theta_E_discharge, theta_E_charge, pi_E_charge,
         kappa_E, theta_C_energy, theta_C_discharge, theta_C_charge, pi_C_charge, kappa_C,
     ) = registered(WMDER_IPP)
-    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
 
     return begin
         sum(
@@ -1488,28 +1429,8 @@ function upper_objective(WMDER_IPP, ipp, p_star, model_data, delta_t, customers,
             # planned capacities.
             ipp.pvf_onm(y, p_star) * (
                 sum(
-                    miu[y, z, d, t] * (
-                    sum(
-                        customers.gamma(z, h) * customers.d_my(y, h, z, d, t) for
-                        h in z_to_h_dict[z]
-                    ) + 
-                    ipp.eximport_my(y, z, d, t) -
-                    # total DG generation at time t
-                    sum(
-                        customers.rho_DG(h, m, z, d, t) * customers.total_der_capacity_my(cust_year, z, h, m) for
-                        h in z_to_h_dict[z], m in customers.index_m
-                    ) * (1 + ipp.loss_dist) +
-                    # remove aggregated behind-the-meter pv/storage generation/consumption since they're front-of-the-meter now
-                    sum(
-                        customers.rho_DG(h, m, z, d, t) * der_aggregator.aggregation_level(dera_year, z) * 
-                        customers.total_pv_stor_capacity_my(cust_year, z, h, m) for h in z_to_h_dict[z], m in (:BTMStorage, :BTMPV)
-                    ) * (1 + ipp.loss_dist) -
-                    # green technology subscription at time t
-                    sum(
-                        ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
-                        for j in green_developer.index_j, h in z_to_h_dict[z]
-                    )
-                    ) for z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+                    miu[y, z, d, t] * net_demand(ipp, model_data, customers, der_aggregator, green_developer, y, z, d, t)
+                    for z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
                 ) - sum(
                     eta[y, p, k, z, d, t] *
                     ipp.rho_E_my(p, k, z, d, t) * planned_capacity_E(ipp, model_data, y, p, k, z) for k in ipp.index_k_existing, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t,
@@ -1824,7 +1745,7 @@ The lower level's primal constraints (`add_dispatch_constraints!`), with p_star'
 capacity expressions and other IPPs' from their plans.
 """
 function add_upper_primal_feasibility!(
-    WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year, slacks,
+    WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, slacks,
 )
     (;
         y_E, y_C, flow, charge_E, discharge_E, energy_E, charge_C, discharge_C, energy_C,
@@ -1843,7 +1764,6 @@ function add_upper_primal_feasibility!(
     )
     add_dispatch_constraints!(
         WMDER_IPP, ipp, model_data, model_data.index_y, vars, dispatch_limits,
-        (y, z, h, m) -> customers.total_der_capacity_my(cust_year, z, h, m), cust_year, dera_year,
         customers, der_aggregator, green_developer, delta_t; name_suffix = "", slacks,
     )
     return
@@ -1854,7 +1774,7 @@ Strong duality: the lower level's primal objective equals its dual objective, wi
 dual × p_star capacity terms replaced by the McCormick product variables (`mce_*`).
 """
 function add_strong_duality!(
-    WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, cust_year, dera_year, slacks,
+    WMDER_IPP, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer, slacks,
 )
     (; y_E, y_C) = registered(WMDER_IPP)
     products = relaxed_products(WMDER_IPP)
@@ -1865,7 +1785,7 @@ function add_strong_duality!(
         lower_primal_objective(WMDER_IPP, ipp, model_data, delta_t, y_E, y_C, slacks, y) ==
         lower_dual_objective(
             WMDER_IPP, ipp, p_star, model_data, customers, der_aggregator, green_developer,
-            cust_year, dera_year, products, slacks, y,
+            products, slacks, y,
         )
     )
     return
@@ -1880,7 +1800,7 @@ strong-duality constraint passes `relaxed_products` (the McCormick variables);
 `ipp_calc_duality_gap` passes `exact_products`.
 """
 function lower_dual_objective(
-    model, ipp, p_star, model_data, customers, der_aggregator, green_developer, cust_year, dera_year,
+    model, ipp, p_star, model_data, customers, der_aggregator, green_developer,
     p_star_product, slacks, y,
 )
     (;
@@ -1888,30 +1808,11 @@ function lower_dual_objective(
         theta_E_charge, pi_E_discharge, pi_E_charge, kappa_E, psi_C, theta_C_energy,
         theta_C_discharge, theta_C_charge, pi_C_discharge, pi_C_charge, kappa_C,
     ) = registered(model)
-    z_to_h_dict = get_one_to_many_dict(model_data.index_z_h_map, :index_z)
     return @expression(
         model,
         sum(
-            miu[y, z, d, t] * (
-                sum(
-                    customers.gamma(z, h) * customers.d_my(y, h, z, d, t) for h in z_to_h_dict[z]
-                ) + ipp.eximport_my(y, z, d, t) -
-                # total DG generation at time t
-                sum(
-                    customers.rho_DG(h, m, z, d, t) * customers.total_der_capacity_my(cust_year, z, h, m) for
-                    h in z_to_h_dict[z], m in customers.index_m
-                ) * (1 + ipp.loss_dist) + 
-                # remove aggregated behind-the-meter pv/storage generation/consumption since they're front-of-the-meter now
-                sum(
-                    customers.rho_DG(h, m, z, d, t) * der_aggregator.aggregation_level(dera_year, z) *
-                    customers.total_pv_stor_capacity_my(cust_year, z, h, m) for h in z_to_h_dict[z], m in (:BTMStorage, :BTMPV)
-                ) * (1 + ipp.loss_dist) -
-                # green technology subscription at time t
-                sum(
-                    ipp.rho_C_my(Symbol("ipp1"), j, z, d, t) * green_subscription_capacity(green_developer, model_data, y, j, z, h)
-                    for j in green_developer.index_j, h in z_to_h_dict[z]
-                )
-            ) for z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+            miu[y, z, d, t] * net_demand(ipp, model_data, customers, der_aggregator, green_developer, y, z, d, t)
+            for z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
         ) - 
         (
             sum(

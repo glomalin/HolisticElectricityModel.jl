@@ -31,7 +31,7 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
 @option struct MPPDCSettings <: Options
     "Maximum number of lower- and upper-level solves per IPP per year."
     max_iter::Int = 10
-    "The iteration stops once the duality gap is at or below this."
+    "The iteration stops once the duality gap is at or below this, unless the McCormick bounds came from a lower level that needed the `lower_only` slacks."
     preferred_duality_gap::Float64 = 0.05
     "The year's result is accepted if the best duality gap is at or below this, with a warning if the gap is above `preferred_duality_gap`; otherwise the run stops with an error. Must be at least `preferred_duality_gap`."
     acceptable_duality_gap::Float64 = 0.2
@@ -45,6 +45,8 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
     max_build::Float64 = 500.0
     "Also solve the hand-written dual of each lower-level problem and warn if its objective differs from the lower level's. A check of the dual algebra that the upper level's dual-feasibility constraints repeat; it costs a second lower-level solve."
     check_lower_dual::Bool = false
+    "Feasibility tolerance (about MW) of the lower level's second solve, tried when the first isn't optimal. The default is looser than the solvers' usual 1e-6, so a lower level isn't infeasible because its capacity, from an upper-level solution, is short of demand by rounding added up over constraints."
+    lower_retry_feasibility_tol::Float64 = 1e-4
     "When lost load (unserved demand) is allowed: `never`; `lower_only`, only in a lower-level solve (which sets the McCormick bounds) that is infeasible without it, and never in the upper level, so the IPP's decision serves all load; or `always`."
     lost_load::String = "lower_only"
     "Value of lost load (\$/MWh): the cost of each MWh of lost load. At least 0: lost load has no limit, so a negative value would make the lower level unbounded."
@@ -65,7 +67,7 @@ above `preferred_duality_gap`, and multiplied by `1 + bound_adjust` (loosened, u
     curtail_dg::String = "lower_only"
     "Cost (\$/MWh) of curtailing customer PV. The default is a typical retail price: what its owners lose on output they would have used. May be negative, as a credit for curtailing."
     dg_curtailment_cost::Float64 = 150.0
-    "If set, only customer PV adopted in this year or later can be curtailed (as under a policy requiring new systems to be curtailable). If not set, all customer PV can be."
+    "If set, only customer PV adopted in this year or later can be curtailed (as under a policy requiring new systems to be curtailable). That is PV adopted in the run: the input data's existing PV isn't included, whatever the year. If not set, all customer PV can be curtailed."
     dg_curtailable_from_year::Maybe{Int} = nothing
 end
 
@@ -77,6 +79,7 @@ config_checks(::Type{MPPDCSettings}) = (
     bound_adjust = InRange(0, 1; open_min = true, open_max = true),
     max_bound_size = InRange(0, nothing; open_min = true),
     max_build = InRange(0, nothing; open_min = true),
+    lower_retry_feasibility_tol = InRange(1e-9, 1e-2), # the range Gurobi accepts
     lost_load = OneOf(BALANCE_SLACK_MODES),
     # lost load has no limit, so a negative cost would make the lower level unbounded; the
     # curtailment costs may be negative (a credit for curtailing), since each has a limit
@@ -161,7 +164,7 @@ end
 "`IPPOptions` for the `IPPGroup` section of a run config, using `solver` (e.g. `:Gurobi`)."
 function IPPOptions(c::IPPGroupConfig, solver::Symbol)
     ipp_solvers = Dict()
-    addsolvers_ipp!(ipp_solvers, solver)
+    addsolvers_ipp!(ipp_solvers, solver, c.mppdc)
     return IPPOptions(IPP_ALGORITHM_MAP[c.ipp_algorithm], ipp_solvers; mppdc = c.mppdc)
 end
 
@@ -169,7 +172,7 @@ abstract type AbstractIPPGroup <: AgentGroup end
 
 mutable struct IPPGroup <: AbstractIPPGroup
     id::String
-    "First year of the window this IPP last finished an upper-level solve for (set in `ipp_calc_duality_gap`; the run's first year until then). Other agents read the IPP's results for this year. In a new window's first lower-level solve it is still the previous window's year, so that solve is built for the previous year (see `lower_level_years`)."
+    "First year of the window this IPP last finished an upper-level solve for (set in `ipp_calc_duality_gap`; the run's first year until then)."
     current_year::Symbol
 
     # Sets
