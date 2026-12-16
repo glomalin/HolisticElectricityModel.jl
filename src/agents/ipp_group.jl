@@ -33,6 +33,8 @@ Each simulation year has two steps:
    profit at them, and the center of the next bounds.
 2. Confirm. The upper level is solved with the most profitable plan held fixed and tight bounds, of
    `confirm_bound_size`. This shows that the whole problem solves at that plan, and gives the results.
+   The plan is fixed because it's the one the lower level has checked: within tight bounds the IPP
+   doesn't see its effect on prices, so if it could adjust the plan, the result could earn less.
 """
 @option struct MPPDCSettings <: Options
     "How the upper level's price bounds are set from the lower level's prices. `supply_curve`: as far as the price can move along the supply curve if a fraction of supply (the bound size) is retired or built. `price`: the price plus or minus a fraction of itself (the bound size)."
@@ -47,7 +49,7 @@ Each simulation year has two steps:
     preferred_duality_gap::Float64 = 0.05
     "The duality gap above which a plan isn't confirmed. If no plan is, the run stops with an error. Must be at least `preferred_duality_gap`."
     acceptable_duality_gap::Float64 = 0.2
-    "Warn if the IPP retires, or builds, more than this fraction of its capacity in a year. It's only a warning: it doesn't limit the plan."
+    "Warn if the IPP replaces more than this fraction of its capacity per year. What it replaces is the smaller of what it retires and what it builds, so building for load growth doesn't count. If the run skips years, the fraction is multiplied by the years since the last one. It's only a warning: it doesn't limit the plan."
     turnover_warning::Float64 = 0.25
     "Upper bound (MW) on the cumulative new capacity, per technology and zone, that the IPP being optimized can build over the look-ahead window."
     max_build::Float64 = 500.0
@@ -113,6 +115,20 @@ function cross_setting_problems(::Type{MPPDCSettings}, s)
     return problems
 end
 
+"Bound sizes above these are allowed, but too wide for their step: `MPPDCSettings` that use them get a warning."
+const WIDE_DECIDE_BOUND_SIZE = 1.0
+const WIDE_CONFIRM_BOUND_SIZE = 0.1
+
+"Warn about bound sizes in `s` that are valid but unusually wide."
+function warn_wide_bounds(s::MPPDCSettings)
+    wide = filter(>(WIDE_DECIDE_BOUND_SIZE), s.decide_bound_sizes)
+    isempty(wide) || @warn "decide_bound_sizes has sizes above $(WIDE_DECIDE_BOUND_SIZE): $(join(wide, ", ")). " *
+          "Sizes are fractions, so prices may be almost unbounded."
+    s.confirm_bound_size > WIDE_CONFIRM_BOUND_SIZE && @warn "confirm_bound_size ($(s.confirm_bound_size)) is above " *
+          "$(WIDE_CONFIRM_BOUND_SIZE). Sizes are fractions, and the confirming solve needs tight bounds for accurate prices."
+    return
+end
+
 """
 Independent power producer (IPP) options.
 """
@@ -157,6 +173,7 @@ function IPPOptions(
     mppdc::MPPDCSettings = MPPDCSettings(),
 )
     check_settings(MPPDCSettings, mppdc)
+    warn_wide_bounds(mppdc)
     hem_solvers = Dict{String, HEMSolver}()
     for (key, val) in solvers
         if val isa MOI.OptimizerWithAttributes

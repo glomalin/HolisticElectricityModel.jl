@@ -176,7 +176,17 @@ The bounds on the upper level's duals did two jobs that pull apart. Loose bounds
 
 These are from a prototype; more deciding solves didn't help. The bounds in the code differ from it in details (hours with little output, prices storage sets).
 
-**What to check at the BA level**, in the retail scenario through 2030: that every year solves, the profit each try promises against what it earns at least-cost prices, and run time (an upper-level solve takes 10–20 minutes). Also compare the plans with VIU's. Profit-seeking should change them, but they should be reasonable; a warning marks a year that retires or builds more than `turnover_warning` (25%) of the IPP's capacity. In comparing, note that:
+**Why the plan is fixed when it's confirmed, and a tighter second deciding solve** (from #85's review). Within tight bounds the IPP doesn't see its effect on prices, so letting the plan adjust there can help or hurt. Re-solving the six-year case with 2% bounds from each year's chosen plan, and checking profit with the lower level:
+
+| Each build and retirement can move by | 2021 | 2022 | 2023 | 2024–2026 |
+|---|---|---|---|---|
+| ±1 MW | +0.1% | 0 | −5.5% | +0.2 to 0.3% |
+| ±5 MW | +0.3% | 0 | −4.9% | +0.9 to 1.3% |
+| any amount | −25% | 0 | −4.2% | +1.3 to 1.6% |
+
+The gains come from dropping retirements that were replaced in the same year. A deciding solve with tight bounds gets them without the risk, since its plan is kept only if the lower level shows it earns more. From the same starting state each year, `decide_bound_sizes` of 0.3 then 0.02 did at least as well as 0.3 then 0.08 in all six years (up to 1.6% better), with as many solves, and retired nothing in 2024–2026 where 0.08 retired and replaced capacity. This is one small case; the BA runs should decide the default.
+
+**What to check at the BA level**, in the retail scenario through 2030: that every year solves, the profit each try promises against what it earns at least-cost prices, and run time (an upper-level solve takes 10–20 minutes). Also compare the plans with VIU's. Profit-seeking should change them, but they should be reasonable; a warning marks a year that replaces more than `turnover_warning` (25%) of the IPP's capacity, where what's replaced is the smaller of what's retired and built. In comparing, note that:
 
 - VIU also turns over a third of the fleet in 2021 (10.2 GW built, 10.7 GW retired), as the model adjusts from the input fleet.
 - WM's `max_build` of 500 MW per technology and zone binds, and VIU has no such limit. In the 349f957 WM run, onshore wind builds exactly 500 MW in all six zones in 2021.

@@ -1,6 +1,7 @@
 # Model builders for the IPP capacity expansion MPPDC (algorithm MPPDCMERTransStorage):
 # the lower-level dispatch problem, its dual, and the upper-level problem with McCormick
-# envelopes. The iteration that solves them is in ipp_group_mppdc_solve.jl.
+# envelopes. The bounds of the envelopes are set in ipp_group_mppdc_bounds.jl, and the models are
+# solved in ipp_group_mppdc_solve.jl.
 # Each model's builder comes first in its section, followed by its helpers in the order it calls them.
 
 # ---- McCormick terms ----
@@ -34,6 +35,12 @@ product_variable_name(term::McCormickTerm) = Symbol("mce_$(term.name)_$(term.cap
 "The name of one of `term`'s four envelope constraints; `corner` is LL, UU, LU or UL."
 envelope_constraint_name(term::McCormickTerm, corner) =
     Symbol("Eq_mce_$(term.name)_$(term.capacity)_p_star_$(corner)")
+
+"Whether `term`'s dual belongs to a limit on storage, rather than on generation."
+is_storage_dual(term::McCormickTerm) = term.capacity in (:x_stor_R, :x_stor_C)
+
+"Whether `term`'s dual belongs to a limit on stored energy (MWh), rather than on power (MW)."
+is_energy_dual(term::McCormickTerm) = term.name in (:theta_E_energy, :theta_C_energy, :pi_E_charge, :pi_C_charge)
 
 const MCCORMICK_TERMS = (
     McCormickTerm(:eta, :Eq_primal_feasible_gen_max_E_lower, nothing, :index_k_existing, :x_R),
@@ -83,6 +90,11 @@ sum_since_run_start(param, model_data, y, idx...) =
 
 "Every IPP but `p_star`, for sums over the other IPPs (pass `init = 0.0`: with one IPP there are none)."
 other_ipps(ipp, p_star) = filter(!=(p_star), ipp.index_p.elements)
+
+"Variable cost (\$/MWh) of existing generation, less its production tax credit."
+variable_cost_E(ipp, y, p, k, z, d, t) = ipp.v_E_my(y, p, k, z, d, t) - ipp.PTC_existing(k)
+"Variable cost (\$/MWh) of new generation, less its production tax credit."
+variable_cost_C(ipp, y, p, k, z, d, t) = ipp.v_C_my(y, p, k, z, d, t) - ipp.PTC_new_my(y, k)
 
 # IPP p's capacity in year y, from the IPP's current plan (x_R_my, x_C_my, ...): existing capacity
 # less the retirements before the window (x_R_cumu) and those planned within it up to y, and new
@@ -1004,98 +1016,6 @@ function bound_prices!(model, price::DualWindow, model_data, delta_t)
         set_upper_bound(model[:miu][y, z, d, t], price.U(y, z, d, t) * hours)
     end
     return
-end
-
-"""
-Bounds on p_star's cumulative retirements and builds within the window (`x_R_mce`, `x_C_mce`,
-`x_stor_R_mce`, `x_stor_C_mce`), as `(lower, upper)` keyed by `McCormickTerm.capacity` (`:x_R`,
-`:x_C`, `:x_stor_R`, `:x_stor_C`). They bound those variables and are the capacity corners of the
-McCormick envelopes. They are not `ipp.x_*_cumu`, which hold retirements and builds before the window. Lower bounds are 0; retirements are bounded above by
-the existing capacity p_star has left at the start of the window, builds by `max_build`.
-"""
-function cumulative_capacity_bounds(ipp, p_star, model_data, max_build)
-    X_R_mce_L = initialize_param("x_R_L", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z)
-    X_R_mce_U = initialize_param("x_R_U", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z)
-    fill!(X_R_mce_U, NaN)
-    X_stor_R_mce_L = initialize_param("x_R_stor_L", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z)
-    X_stor_R_mce_U = initialize_param("x_R_stor_U", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z)
-    fill!(X_stor_R_mce_U, NaN)
-    # Existing capacity p_star has left at the start of the window. It bounds cumulative
-    # retirements within the window (x_R_mce, x_stor_R_mce); Eq_sigma and Eq_sigma_stor enforce
-    # the same limit.
-    for y in model_data.index_y
-        for k in ipp.index_k_existing
-            for z in model_data.index_z
-                X_R_mce_U(y, k, z, :) .= remaining_existing_capacity(
-                    ipp.x_E_my(p_star, z, k), ipp.x_R_cumu(p_star, k, z), p_star, k, z,
-                )
-            end
-        end
-    end
-    for y in model_data.index_y
-        for s in ipp.index_stor_existing
-            for z in model_data.index_z
-                X_stor_R_mce_U(y, s, z, :) .= remaining_existing_capacity(
-                    ipp.x_stor_E_my(p_star, z, s), ipp.x_stor_R_cumu(p_star, s, z), p_star, s, z,
-                )
-            end
-        end
-    end
-
-    X_C_mce_L = initialize_param("x_C_L", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z)
-    X_C_mce_U = initialize_param("x_C_U", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z)
-    X_stor_C_mce_L = initialize_param("x_C_stor_L", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z)
-    X_stor_C_mce_U = initialize_param("x_C_stor_U", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z)
-    for y in model_data.index_y
-        for k in ipp.index_k_new
-            for z in model_data.index_z
-                # need to have constraints in the optimization as well
-                # this hard-coded number needs to change
-                X_C_mce_U(y, k, z, :) .= max_build
-            end
-        end
-    end
-    for y in model_data.index_y
-        for s in ipp.index_stor_new
-            for z in model_data.index_z
-                # need to have constraints in the optimization as well
-                # this hard-coded number needs to change
-                X_stor_C_mce_U(y, s, z, :) .= max_build
-            end
-        end
-    end
-
-    return Dict(
-        :x_R => (X_R_mce_L, X_R_mce_U),
-        :x_C => (X_C_mce_L, X_C_mce_U),
-        :x_stor_R => (X_stor_R_mce_L, X_stor_R_mce_U),
-        :x_stor_C => (X_stor_C_mce_L, X_stor_C_mce_U),
-    )
-end
-
-"""
-Tolerance for [`remaining_existing_capacity`](@ref): a remainder this close to zero is treated as
-rounding error and set to zero.
-"""
-const REMAINING_CAPACITY_TOL = 1e-6
-
-"""
-Return existing capacity `existing` minus cumulative retirements `retired_before_window` for IPP
-`p`, technology `k` and zone `z`: the capacity that can still be retired in the look-ahead window.
-
-Values in `[-REMAINING_CAPACITY_TOL, 0)` are rounding error and return zero. A more negative value
-means more capacity was retired than existed. The upper-level problem is then infeasible
-(`Eq_sigma`/`Eq_sigma_stor`), so this raises an error naming the entry.
-"""
-function remaining_existing_capacity(existing, retired_before_window, p, k, z)
-    remaining = existing - retired_before_window
-    if remaining < -REMAINING_CAPACITY_TOL
-        error(
-            "Cumulative retirements exceed existing capacity for IPP $(p), technology $(k), " *
-            "zone $(z): existing $(existing), retired before this window $(retired_before_window).",
-        )
-    end
-    return max(remaining, 0.0)
 end
 
 """

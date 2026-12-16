@@ -193,10 +193,19 @@ end
     model_data.index_y.elements = [Symbol(2021)]
     existing = sum(ipp.x_E_my(:ipp1, z, k) for k in ipp.index_k_existing, z in model_data.index_z) +
                sum(ipp.x_stor_E_my(:ipp1, z, s) for s in ipp.index_stor_existing, z in model_data.index_z)
-    ipp.x_C_my(Symbol(2021), :ipp1, :gas, :z1, :) .= 0.1 * existing
     problem = mppdc_problem(case, 2021)
-    @test_logs (:info, r"retires 0.0% of its capacity and builds 10.0%") HEM.log_turnover(problem, 0.25)
-    @test_logs (:warn, r"builds 10.0%. That is a lot") HEM.log_turnover(problem, 0.05)
+    # builds alone, as for load growth, replace nothing
+    ipp.x_C_my(Symbol(2021), :ipp1, :gas, :z1, :) .= 0.3 * existing
+    @test_logs (:info, r"retires 0.0% of its capacity and builds 30.0%, so it replaces 0.0%") HEM.log_turnover(problem, 0.05)
+    ipp.x_R_my(Symbol(2021), :ipp1, :gas, :z1, :) .= 0.1 * existing
+    @test_logs (:info, r"replaces 10.0% in 1 year") HEM.log_turnover(problem, 0.15)
+    @test_logs (:warn, r"replaces 10.0% in 1 year\(s\). That is a lot") HEM.log_turnover(problem, 0.05)
+    # the warning level is per year, so it goes further in a run that skips years
+    model_data.index_y.elements = [Symbol(2023)]
+    model_data.index_y_fix.elements = [Symbol(2021), Symbol(2023)]
+    ipp.x_C_my(Symbol(2023), :ipp1, :gas, :z1, :) .= 0.1 * existing
+    ipp.x_R_my(Symbol(2023), :ipp1, :gas, :z1, :) .= 0.1 * existing
+    @test_logs (:info, r"replaces 10.0% in 2 year") HEM.log_turnover(problem, 0.06)
 end
 
 @testset "a full run solves every year, without shortage prices: $rule" for rule in HEM.BOUND_RULES

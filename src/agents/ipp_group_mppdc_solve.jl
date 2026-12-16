@@ -241,8 +241,10 @@ function profit_at_lower_level(
 end
 
 """
-Log how much of its capacity p_star retires and builds each year in its current plan, and warn if either
-is more than the fraction `warn_above`.
+Log how much of its capacity p_star retires, builds and replaces each year in its current plan. What it
+replaces is the smaller of what it retires and what it builds. Warn if that's more than the fraction
+`warn_above` per year since the last model year. Every retirement is the IPP's choice: the model has no
+planned or lifetime-based ones to leave out.
 """
 function log_turnover(problem, warn_above)
     (; ipp, p_star, model_data) = problem
@@ -257,16 +259,25 @@ function log_turnover(problem, warn_above)
                   sum(ipp.x_stor_R_my(y, p_star, s, z) for s in ipp.index_stor_existing, z in z)
         built = sum(ipp.x_C_my(y, p_star, k, z) for k in ipp.index_k_new, z in z) +
                 sum(ipp.x_stor_C_my(y, p_star, s, z) for s in ipp.index_stor_new, z in z)
+        replaced = min(retired, built)
+        years = years_since_last(model_data, y)
         percent(mw) = round(100 * mw / before; sigdigits = 3)
-        message = "IPP $(p_star) in $(y) retires $(percent(retired))% of its capacity and builds $(percent(built))%."
-        if max(retired, built) > warn_above * before
-            @warn message * " That is a lot for one year: check that the plan is reasonable."
+        message = "IPP $(p_star) in $(y) retires $(percent(retired))% of its capacity and builds " *
+                  "$(percent(built))%, so it replaces $(percent(replaced))% in $(years) year(s)."
+        if replaced > warn_above * years * before
+            @warn message * " That is a lot: check that the plan is reasonable."
         else
             @info message
         end
         before += built - retired
     end
     return
+end
+
+"The number of years from the model year before `y` to `y`; 1 for the first year of the run."
+function years_since_last(model_data, y)
+    earlier = [model_data.year(yy) for yy in model_data.index_y_fix if model_data.year(yy) < model_data.year(y)]
+    return isempty(earlier) ? 1 : Int(model_data.year(y) - maximum(earlier))
 end
 
 """
@@ -299,6 +310,15 @@ end
 
 "Whether the lower-level model `lower` needed the `lower_only` slacks, so their costs can set its prices."
 used_fallback_slacks(lower) = any(s.mode == "lower_only" for s in lower.ext[:balance_slacks])
+
+"Each zone's price (\$/MWh) in the solved lower level, as a `Dict` from `(y, z, d, t)`."
+function lower_level_prices(lower, model_data, delta_t)
+    balance = lower[:Eq_primal_feasible_supplydemandbalance_lower]
+    return Dict(
+        (y, z, d, t) => dual(balance[y, z, d, t]) / (model_data.omega(d) * delta_t)
+        for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+    )
+end
 
 """
 Build and solve the lower-level problem, first without the `lower_only` balance slacks and, if it's

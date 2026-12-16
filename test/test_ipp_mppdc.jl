@@ -39,6 +39,10 @@ end
     @test ipp_options(max_build = 1000.0).mppdc.max_build == 1000.0
     @test_throws r"decide_bound_sizes: 0.0 is not > 0" ipp_options(decide_bound_sizes = [0.3, 0.0])
     @test_throws r"decide_bound_sizes: must have at least one entry" ipp_options(decide_bound_sizes = Float64[])
+    # sizes this wide are allowed, with a warning
+    @test_logs (:warn, r"decide_bound_sizes has sizes above 1.0: 1.5\.") ipp_options(decide_bound_sizes = [1.5, 0.3])
+    @test_logs (:warn, r"confirm_bound_size \(0.2\) is above 0.1") ipp_options(confirm_bound_size = 0.2)
+    @test_logs ipp_options()
     @test_throws r"max_iter \(1\) is less than the number of decide_bound_sizes \(2\)" ipp_options(max_iter = 1)
     @test_throws r"acceptable_duality_gap \(0.2\) is less than preferred_duality_gap \(0.3\)" ipp_options(
         preferred_duality_gap = 0.3,

@@ -1,6 +1,40 @@
-# Bounds on the upper level's prices and duals (algorithm MPPDCMERTransStorage), from a solved
-# lower level. Each hour's price gets its own range; the bounds on the other duals follow from it.
-# mccormick_bounds comes first; its helpers follow in the order it calls them.
+# Bounds for the upper level's McCormick envelopes (algorithm MPPDCMERTransStorage): on the prices and
+# the other lower-level duals, and on p_star's capacity. The envelopes are built in ipp_group_mppdc_model.jl.
+#
+# mccormick_bounds sets the bounds on the duals, from a solved lower level:
+# 1. Take each hour's price from the lower level (lower_level_prices).
+# 2. Set how far each price can move, as a range (price_ranges).
+# 3. From those ranges, set the bounds on the duals of the limits on generation (generator_window) and
+#    storage (storage_window).
+#
+# cumulative_capacity_bounds sets the bounds on capacity.
+# In each section, the main function comes first and its helpers follow in the order it calls them.
+
+# ---- Bounds on the duals ----
+
+"""
+Bounds on the upper level's prices and duals for `p_star`, as a [`DualBounds`](@ref), around the solved
+lower level `lower`. `size` is a fraction that sets how wide they are. What it's a fraction of depends
+on `rule`:
+
+- `"price"`: the price. Each hour's price can move by `size` times itself.
+- `"supply_curve"`: the supply. Each hour's price can move as far as it would if `size` times the hour's
+  output were retired or built.
+
+See `price_ranges` for the details of both, and for prices set by lost load or curtailment.
+"""
+function mccormick_bounds(lower, ipp, p_star, model_data, delta_t; rule, size)
+    prices = lower_level_prices(lower, model_data, delta_t)
+    ranges = price_ranges(lower, prices, ipp, model_data; rule, size)
+    windows = Dict(
+        term.name => if is_storage_dual(term)
+            storage_window(term, lower, prices, ranges, ipp, p_star, model_data, delta_t)
+        else
+            generator_window(term, ranges, ipp, p_star, model_data, delta_t)
+        end for term in MCCORMICK_TERMS
+    )
+    return DualBounds(windows, ranges)
+end
 
 "Prices nearer zero than this (\$/MWh) get the same margin as this price, so the margin isn't near zero too."
 const PRICE_MARGIN_FLOOR = 10.0
@@ -9,113 +43,18 @@ const PRICE_MARGIN_FLOOR = 10.0
 const SUPPLY_CURVE_MARGIN = 0.1
 
 """
-The bounds on the upper level's duals for `p_star`, around the solved lower level `lower`. `size` is how
-wide they are, as a fraction:
+The range each zone's price can move in, in each hour, as a `DualWindow` in \$/MWh indexed by (y, z, d, t).
 
-- `rule = "price"`: each hour's price can change by `size` times itself.
-- `rule = "supply_curve"`: each hour's price can go as far as the supply curve allows if supply
-  changes by `size` times its output (see `supply_curve_range`), plus a margin of at most
-  `SUPPLY_CURVE_MARGIN`. This covers the price's jump to the next unit's cost.
+`rule` and `size` set how far the price can move:
+- `"price"`: by `size` times itself.
+- `"supply_curve"`: as far as the supply curve takes it if supply changes by `size` times the hour's output
+  (see `supply_curve_range`), plus a margin of `size` or `SUPPLY_CURVE_MARGIN`, whichever is smaller.
+  This covers the price's jump to the next unit's cost.
 
-With either rule, prices stay between the lowest and highest that units' costs and the `always` balance
-slacks can set (see `price_limits`), plus the margin. A price outside them came from a `lower_only` slack:
-a shortage price can fall to the cost of the costliest unit running, and a surplus price can rise to the
-cost of the cheapest unit with spare output.
-
-A generator's dual is its margin, the price less its variable cost, or 0 if that's negative: its bounds
-are the margins at the ends of the price range. The storage duals are sums and differences of the
-day's prices, so they can change by as much as those.
-"""
-function mccormick_bounds(lower, ipp, p_star, model_data, delta_t; rule, size)
-    index_y, index_z, index_d, index_t = model_data.index_y, model_data.index_z, model_data.index_d, model_data.index_t
-    prices = lower_level_prices(lower, model_data, delta_t)
-    ranges = price_ranges(lower, prices, ipp, model_data; rule, size)
-    used_fallback = used_fallback_slacks(lower)
-
-    windows = Dict{Symbol, DualWindow}()
-    for term in MCCORMICK_TERMS
-        duals = lower_level_duals(lower, term, ipp, p_star, model_data)
-        L = mccormick_param("$(term.name)_L", term, ipp, model_data)
-        U = mccormick_param("$(term.name)_U", term, ipp, model_data)
-        for y in index_y, z in index_z, d in index_d
-            hours = model_data.omega(d) * delta_t
-            if term.name in (:eta, :lambda)
-                cost = term.name == :eta ? variable_cost_E : variable_cost_C
-                for k in getfield(ipp, term.index), t in index_t
-                    c = cost(ipp, y, p_star, k, z, d, t)
-                    L(y, k, z, d, t, :) .= max(0.0, ranges.L(y, z, d, t) - c) * hours
-                    U(y, k, z, d, t, :) .= max(0.0, ranges.U(y, z, d, t) - c) * hours
-                end
-                continue
-            end
-            # the duals of limits on stored energy are per MWh, the others per MW
-            scale = is_energy_dual(term) ? model_data.omega(d) : hours
-            change = scale * maximum(
-                let p = clamp(prices[y, z, d, t], ranges.L(y, z, d, t), ranges.U(y, z, d, t))
-                    max(ranges.U(y, z, d, t) - p, p - ranges.L(y, z, d, t))
-                end for t in index_t
-            )
-            spread = scale * (
-                maximum(ranges.U(y, z, d, t) for t in index_t) -
-                min(0.0, minimum(ranges.L(y, z, d, t) for t in index_t))
-            )
-            for s in getfield(ipp, term.index), t in index_t
-                dual_value = duals(y, s, z, d, t)
-                # duals that come from shortage prices say nothing about the dual without the shortage
-                low = used_fallback ? 0.0 : max(0.0, dual_value - change)
-                L(y, s, z, d, t, :) .= low
-                # each dual is paid for by the day's price spread, after losses
-                U(y, s, z, d, t, :) .= max(low, min(dual_value + 2 * change, 1.2 * spread))
-            end
-        end
-        windows[term.name] = DualWindow(L, U)
-    end
-    return DualBounds(windows, ranges)
-end
-
-is_energy_dual(term::McCormickTerm) = term.name in (:theta_E_energy, :theta_C_energy, :pi_E_charge, :pi_C_charge)
-
-"Variable cost (\$/MWh) of existing generation, less its production tax credit."
-variable_cost_E(ipp, y, p, k, z, d, t) = ipp.v_E_my(y, p, k, z, d, t) - ipp.PTC_existing(k)
-"Variable cost (\$/MWh) of new generation, less its production tax credit."
-variable_cost_C(ipp, y, p, k, z, d, t) = ipp.v_C_my(y, p, k, z, d, t) - ipp.PTC_new_my(y, k)
-
-"Each zone's price (\$/MWh) in the solved lower level, by (y, z, d, t)."
-function lower_level_prices(lower, model_data, delta_t)
-    balance = lower[:Eq_primal_feasible_supplydemandbalance_lower]
-    return Dict(
-        (y, z, d, t) => dual(balance[y, z, d, t]) / (model_data.omega(d) * delta_t)
-        for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-    )
-end
-
-"The absolute values of `term`'s duals for `p_star` in the solved lower-level model."
-function lower_level_duals(lower, term::McCormickTerm, ipp, p_star, model_data)
-    duals = mccormick_param("$(term.name)_param", term, ipp, model_data)
-    fill!(duals, NaN)
-    first_t = first(model_data.index_t.elements)
-    for y in model_data.index_y, s in getfield(ipp, term.index), z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-        con = if !isnothing(term.lower_constraint_first_t) && t == first_t
-            term.lower_constraint_first_t
-        else
-            term.lower_constraint
-        end
-        duals(y, s, z, d, t, :) .= abs(dual.(lower[con][y, p_star, s, z, d, t]))
-    end
-    return duals
-end
-
-"An empty parameter for one McCormick term, indexed by (y, tech, z, d, t) for the current years."
-function mccormick_param(name, term::McCormickTerm, ipp, model_data)
-    return initialize_param(
-        name, deepcopy(model_data.index_y), getfield(ipp, term.index),
-        model_data.index_z, model_data.index_d, model_data.index_t,
-    )
-end
-
-"""
-The price range of each zone and hour, as a `DualWindow` in \$/MWh, with `rule` and `size` as in
-`mccormick_bounds`. Zones with the same price share a supply curve, since their units compete.
+Units' costs and the `always` balance slacks limit the range (see `price_limits`). Only a `lower_only` slack
+can put a price outside those limits, and it isn't available in the upper level. So with either rule:
+- a shortage price can fall as far as the cost of the costliest unit running;
+- a surplus price can rise as far as the cost of the cheapest unit with spare output.
 """
 function price_ranges(lower, prices, ipp, model_data; rule, size)
     empty_range(name) = initialize_param(
@@ -138,21 +77,28 @@ function price_ranges(lower, prices, ipp, model_data; rule, size)
                 sum(output[u.p, u.k, z, t] for u in units[z], t in model_data.index_t) / length(model_data.index_t)
             for t in model_data.index_t, z in model_data.index_z
                 price = prices[y, z, d, t]
+                # zones with the same price share a supply curve, since their units compete
                 area = [zz for zz in model_data.index_z if abs(prices[y, zz, d, t] - price) < 1e-4]
                 curve = [
                     let used = output[u.p, u.k, zz, t]
                         (cost = u.cost(d, t), used = used, spare = u.available(d, t) - used)
                     end for zz in area for u in units[zz]
                 ]
-                low, high = if rule == "price"
-                    price > shortage_price ? (costliest_used(curve, cap), cap) :
-                    price < floor ? (floor, cheapest_spare(curve, floor)) : (price, price)
-                else
+
+                # how far the price can move, before the margin
+                low, high = if rule == "supply_curve"
                     # in an hour with little output, change supply by a share of the day's mean
                     change = size * max(sum(u.used for u in curve), sum(mean_output, area))
                     supply_curve_range(curve, price, change, floor, cap)
+                elseif price > shortage_price
+                    (costliest_used(curve, cap), cap)
+                elseif price < floor
+                    (floor, cheapest_spare(curve, floor))
+                else
+                    (price, price) # the margin does the rest
                 end
-                # the limits don't cut off a price that storage sets
+
+                # keep it within the limits, but don't cut off a price that storage sets
                 high = min(high, price > shortage_price ? cap : max(price, cap))
                 low = min(max(low, floor), high)
                 L(y, z, d, t, :) .= low - widen(low)
@@ -164,9 +110,14 @@ function price_ranges(lower, prices, ipp, model_data; rule, size)
 end
 
 """
-Every IPP's generating units in zone `z` and year `y`: their `cost` (\$/MWh) and the output `available`
-(MW) in hour (`d`, `t`) with the IPPs' current plans, the lower-level variable with their `output`, and
-whether they `can_run` this year (the existing ones may all have been retired).
+Every IPP's generating units in zone `z` and year `y`, with the IPPs' current plans. Returns a vector with a
+named tuple for each unit:
+
+- `p`, `k`, `z`: its IPP, technology and zone
+- `output`: the name of the lower-level variable with its output
+- `can_run`: whether it has any capacity this year (existing units may all have been retired)
+- `cost`: a function of `(d, t)`, its variable cost (\$/MWh)
+- `available`: a function of `(d, t)`, the most it can generate (MW)
 """
 function zone_units(ipp, model_data, y, z)
     existing = [
@@ -191,9 +142,9 @@ function zone_units(ipp, model_data, y, z)
 end
 
 """
-The lowest and highest prices (\$/MWh) that the `units` (by zone) and the `always` balance slacks can set:
-the lowest and highest variable cost, less than which a curtailment slack can set a price, and more than
-which lost load or undelivered exports can.
+The lowest and highest prices (\$/MWh) that the `units` (a `Dict` by zone) and the `always` balance slacks
+can set, as `(floor, cap)`. These are the lowest and highest variable costs of the units, unless a slack
+goes further: curtailment can set a lower price, and lost load or undelivered exports a higher one.
 """
 function price_limits(lower, units, model_data)
     costs = [
@@ -205,7 +156,7 @@ function price_limits(lower, units, model_data)
     return extrema(vcat(costs, slack_prices))
 end
 
-"The lowest round-trip efficiency of any storage in year `y` (1 if there is none)."
+"The lowest round-trip efficiency, as a fraction, of any storage in year `y` (1 if there is none)."
 function lowest_round_trip_efficiency(ipp, y, model_data)
     return minimum(
         Iterators.flatten((
@@ -219,28 +170,29 @@ end
 "Output or spare capacity below this (MW) is rounding error."
 const UNIT_OUTPUT_TOL = 1e-6
 
-"The cost of the costliest unit running in `curve`, or `if_none`."
+"The cost (\$/MWh) of the costliest unit running in `curve`, or `if_none`."
 function costliest_used(curve, if_none)
     costs = [u.cost for u in curve if u.used > UNIT_OUTPUT_TOL]
     return isempty(costs) ? if_none : maximum(costs)
 end
 
-"The cost of the cheapest unit in `curve` that could run more, or `if_none`."
+"The cost (\$/MWh) of the cheapest unit in `curve` that could run more, or `if_none`."
 function cheapest_spare(curve, if_none)
     costs = [u.cost for u in curve if u.spare > UNIT_OUTPUT_TOL]
     return isempty(costs) ? if_none : minimum(costs)
 end
 
 """
-How far `price` can move if supply changes by `change` MW, as `(low, high)`. `curve` has each unit's `cost`,
-output in use (`used`) and `spare` output.
+How far `price` can move if supply changes by `change` MW, as `(low, high)` in \$/MWh. `curve` is a vector with
+each unit's `cost` (\$/MWh), output in use (`used`, MW) and `spare` output (MW).
 
-- Retiring `change` MW calls on the cheapest spare units: the price can rise to the cost of the last one
+- `high`: retiring `change` MW calls on the cheapest spare units. The price can rise to the cost of the last one
   needed, or to `cap` if they run out.
-- Building `change` MW that runs first displaces the costliest units in use: the price can fall to the cost of the
-  last one displaced, or to `floor` if they run out.
+- `low`: building `change` MW that runs first displaces the costliest units in use. The price can fall to the
+  cost of the last one displaced, or to `floor` if they run out.
 """
 function supply_curve_range(curve, price, change, floor, cap)
+    # retire: use up spare output, cheapest first
     high = price
     left = change
     for u in sort(curve; by = u -> u.cost)
@@ -250,6 +202,8 @@ function supply_curve_range(curve, price, change, floor, cap)
         left <= 0 && break
     end
     left > 0 && (high = max(high, cap))
+
+    # build: displace output in use, costliest first
     low = price
     left = change
     for u in sort(curve; by = u -> -u.cost)
@@ -260,4 +214,186 @@ function supply_curve_range(curve, price, change, floor, cap)
     end
     left > 0 && (low = min(low, floor))
     return low, high
+end
+
+"""
+Bounds on the dual of a limit on generation (`eta` or `lambda`), as a `DualWindow`. The dual is what one
+more MW would earn: the price less the unit's variable cost, or 0 if it costs more than the price. So its
+bounds are that margin at the two ends of the price range.
+"""
+function generator_window(term, ranges, ipp, p_star, model_data, delta_t)
+    L = mccormick_param("$(term.name)_L", term, ipp, model_data)
+    U = mccormick_param("$(term.name)_U", term, ipp, model_data)
+    variable_cost = term.name == :eta ? variable_cost_E : variable_cost_C
+    for y in model_data.index_y, k in getfield(ipp, term.index), z in model_data.index_z,
+        d in model_data.index_d, t in model_data.index_t
+
+        hours = model_data.omega(d) * delta_t
+        cost = variable_cost(ipp, y, p_star, k, z, d, t)
+        L(y, k, z, d, t, :) .= max(0.0, ranges.L(y, z, d, t) - cost) * hours
+        U(y, k, z, d, t, :) .= max(0.0, ranges.U(y, z, d, t) - cost) * hours
+    end
+    return DualWindow(L, U)
+end
+
+"""
+Bounds on the dual of a limit on storage, as a `DualWindow`. Storage earns the difference between prices in
+the same day, so its duals are sums and differences of the day's prices. Their bounds are set around their
+values in `lower`, from how far the day's prices can move.
+"""
+function storage_window(term, lower, prices, ranges, ipp, p_star, model_data, delta_t)
+    L = mccormick_param("$(term.name)_L", term, ipp, model_data)
+    U = mccormick_param("$(term.name)_U", term, ipp, model_data)
+    duals = lower_level_duals(lower, term, ipp, p_star, model_data)
+    # duals that come from shortage prices say nothing about the dual without the shortage
+    ignore_duals = used_fallback_slacks(lower)
+    for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d
+        # from $/MWh to the dual's units: limits on stored energy are per MWh, the others per MW
+        scale = model_data.omega(d) * (is_energy_dual(term) ? 1 : delta_t)
+        change = scale * largest_price_change(prices, ranges, model_data, y, z, d)
+        spread = scale * largest_price_spread(ranges, model_data, y, z, d)
+        for s in getfield(ipp, term.index), t in model_data.index_t
+            dual_value = duals(y, s, z, d, t)
+            low = ignore_duals ? 0.0 : max(0.0, dual_value - change)
+            # A difference of two prices can grow by twice the change in one. But the dual can't be more than the
+            # day's price spread pays for; the 1.2 leaves room for storage losses.
+            high = max(low, min(dual_value + 2 * change, 1.2 * spread))
+            L(y, s, z, d, t, :) .= low
+            U(y, s, z, d, t, :) .= high
+        end
+    end
+    return DualWindow(L, U)
+end
+
+"The furthest (\$/MWh) that any of day `d`'s prices in zone `z` can move within its range."
+function largest_price_change(prices, ranges, model_data, y, z, d)
+    return maximum(model_data.index_t) do t
+        low, high = ranges.L(y, z, d, t), ranges.U(y, z, d, t)
+        # a shortage or surplus price can be outside its range; measure from the nearest end
+        price = clamp(prices[y, z, d, t], low, high)
+        max(high - price, price - low)
+    end
+end
+
+"The largest difference (\$/MWh) the ranges allow between day `d`'s prices in zone `z`, or between a price and 0."
+function largest_price_spread(ranges, model_data, y, z, d)
+    highest = maximum(ranges.U(y, z, d, t) for t in model_data.index_t)
+    lowest = minimum(ranges.L(y, z, d, t) for t in model_data.index_t)
+    return highest - min(0.0, lowest)
+end
+
+"The absolute values of `term`'s duals for `p_star` in the solved lower level, as a parameter indexed by (y, tech, z, d, t)."
+function lower_level_duals(lower, term::McCormickTerm, ipp, p_star, model_data)
+    duals = mccormick_param("$(term.name)_param", term, ipp, model_data)
+    fill!(duals, NaN)
+    first_t = first(model_data.index_t.elements)
+    for y in model_data.index_y, s in getfield(ipp, term.index), z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+        con = if !isnothing(term.lower_constraint_first_t) && t == first_t
+            term.lower_constraint_first_t
+        else
+            term.lower_constraint
+        end
+        duals(y, s, z, d, t, :) .= abs(dual.(lower[con][y, p_star, s, z, d, t]))
+    end
+    return duals
+end
+
+"An empty parameter for one McCormick term, indexed by (y, tech, z, d, t) for the current years."
+function mccormick_param(name, term::McCormickTerm, ipp, model_data)
+    return initialize_param(
+        name, deepcopy(model_data.index_y), getfield(ipp, term.index),
+        model_data.index_z, model_data.index_d, model_data.index_t,
+    )
+end
+
+# ---- Bounds on capacity ----
+
+"""
+Bounds on p_star's cumulative retirements and builds within the window (`x_R_mce`, `x_C_mce`,
+`x_stor_R_mce`, `x_stor_C_mce`), as `(lower, upper)` keyed by `McCormickTerm.capacity` (`:x_R`,
+`:x_C`, `:x_stor_R`, `:x_stor_C`). They bound those variables and are the capacity corners of the
+McCormick envelopes. Lower bounds are 0. Retirements are bounded above by the existing capacity
+p_star has left at the start of the window, and builds by `max_build`.
+
+They are not `ipp.x_*_cumu`, which hold retirements and builds before the window.
+"""
+function cumulative_capacity_bounds(ipp, p_star, model_data, max_build)
+    X_R_mce_L = initialize_param("x_R_L", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z)
+    X_R_mce_U = initialize_param("x_R_U", deepcopy(model_data.index_y), ipp.index_k_existing, model_data.index_z)
+    fill!(X_R_mce_U, NaN)
+    X_stor_R_mce_L = initialize_param("x_R_stor_L", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z)
+    X_stor_R_mce_U = initialize_param("x_R_stor_U", deepcopy(model_data.index_y), ipp.index_stor_existing, model_data.index_z)
+    fill!(X_stor_R_mce_U, NaN)
+    # Existing capacity p_star has left at the start of the window. It bounds cumulative
+    # retirements within the window (x_R_mce, x_stor_R_mce); Eq_sigma and Eq_sigma_stor enforce
+    # the same limit.
+    for y in model_data.index_y
+        for k in ipp.index_k_existing
+            for z in model_data.index_z
+                X_R_mce_U(y, k, z, :) .= remaining_existing_capacity(
+                    ipp.x_E_my(p_star, z, k), ipp.x_R_cumu(p_star, k, z), p_star, k, z,
+                )
+            end
+        end
+    end
+    for y in model_data.index_y
+        for s in ipp.index_stor_existing
+            for z in model_data.index_z
+                X_stor_R_mce_U(y, s, z, :) .= remaining_existing_capacity(
+                    ipp.x_stor_E_my(p_star, z, s), ipp.x_stor_R_cumu(p_star, s, z), p_star, s, z,
+                )
+            end
+        end
+    end
+
+    X_C_mce_L = initialize_param("x_C_L", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z)
+    X_C_mce_U = initialize_param("x_C_U", deepcopy(model_data.index_y), ipp.index_k_new, model_data.index_z)
+    X_stor_C_mce_L = initialize_param("x_C_stor_L", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z)
+    X_stor_C_mce_U = initialize_param("x_C_stor_U", deepcopy(model_data.index_y), ipp.index_stor_new, model_data.index_z)
+    for y in model_data.index_y
+        for k in ipp.index_k_new
+            for z in model_data.index_z
+                X_C_mce_U(y, k, z, :) .= max_build
+            end
+        end
+    end
+    for y in model_data.index_y
+        for s in ipp.index_stor_new
+            for z in model_data.index_z
+                X_stor_C_mce_U(y, s, z, :) .= max_build
+            end
+        end
+    end
+
+    return Dict(
+        :x_R => (X_R_mce_L, X_R_mce_U),
+        :x_C => (X_C_mce_L, X_C_mce_U),
+        :x_stor_R => (X_stor_R_mce_L, X_stor_R_mce_U),
+        :x_stor_C => (X_stor_C_mce_L, X_stor_C_mce_U),
+    )
+end
+
+"""
+Tolerance for [`remaining_existing_capacity`](@ref): a remainder this close to zero is treated as
+rounding error and set to zero.
+"""
+const REMAINING_CAPACITY_TOL = 1e-6
+
+"""
+Return existing capacity `existing` minus cumulative retirements `retired_before_window` for IPP
+`p`, technology `k` and zone `z`: the capacity that can still be retired in the look-ahead window.
+
+Values in `[-REMAINING_CAPACITY_TOL, 0)` are rounding error and return zero. A more negative value
+means more capacity was retired than existed. The upper-level problem is then infeasible
+(`Eq_sigma`/`Eq_sigma_stor`), so this raises an error naming the entry.
+"""
+function remaining_existing_capacity(existing, retired_before_window, p, k, z)
+    remaining = existing - retired_before_window
+    if remaining < -REMAINING_CAPACITY_TOL
+        error(
+            "Cumulative retirements exceed existing capacity for IPP $(p), technology $(k), " *
+            "zone $(z): existing $(existing), retired before this window $(retired_before_window).",
+        )
+    end
+    return max(remaining, 0.0)
 end
