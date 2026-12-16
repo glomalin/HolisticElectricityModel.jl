@@ -156,12 +156,15 @@ The small WM case (`write_small_wm_case`), set up but not solved: `input_dir`, `
 options, and the agents. `mppdc` are `MPPDCSettings`.
 """
 function small_wm_case(; mppdc...)
+    mppdc_settings = MPPDCSettings(; mppdc...)
     input_dir = write_small_wm_case(mktempdir())
     highs = optimizer_with_attributes(HiGHS.Optimizer, "output_flag" => false)
     highs_retry = optimizer_with_attributes(
-        HiGHS.Optimizer, "output_flag" => false, "primal_feasibility_tolerance" => HEM.LOWER_RETRY_FEASIBILITY_TOL,
+        HiGHS.Optimizer,
+        "output_flag" => false,
+        "primal_feasibility_tolerance" => mppdc_settings.lower_retry_feasibility_tol,
     )
-    # HiGHS can't solve the upper level, a badly scaled QP
+    # HiGHS doesn't finish on the upper level because of its quadratic capacity-market revenue
     ipopt = optimizer_with_attributes(Ipopt.Optimizer, "print_level" => 0, "sb" => "yes")
     hem_opts = HEMOptions(WM(), DERAdoption(), NullUseCase(), DERAggregation())
     ipp_opts = IPPOptions(
@@ -171,7 +174,7 @@ function small_wm_case(; mppdc...)
             "solve_agent_problem_ipp_mppdc_mccormic_lower" => highs,
             "solve_agent_problem_ipp_mppdc_mccormic_lower_presolve" => highs_retry,
         );
-        mppdc = MPPDCSettings(; mppdc...),
+        mppdc = mppdc_settings,
     )
     agent_options = HEM.AgentOptionsStore(
         Dict(
