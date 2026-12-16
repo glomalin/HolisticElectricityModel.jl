@@ -79,6 +79,17 @@ function one_zone_in_2022()
     return (; ipp, model_data, customers, der_aggregator, green_developer)
 end
 
+@testset "the lower level's retry tolerance is passed to the solver" begin
+    config = HEM.IPPGroupConfig(;
+        ipp_algorithm = "MPPDCMERTransStorage",
+        mppdc = MPPDCSettings(lower_retry_feasibility_tol = 1e-5),
+    )
+    for (solver, parameter) in [(:Gurobi, "FeasibilityTol"), (:Xpress, "FEASTOL")]
+        retry = IPPOptions(config, solver).solvers["solve_agent_problem_ipp_mppdc_mccormic_lower_presolve"]
+        @test (MOI.RawOptimizerAttribute(parameter) => 1e-5) in retry.attributes.params
+    end
+end
+
 @testset "net demand: the solve year's resources and all adoption so far" begin
     (; ipp, model_data, customers, der_aggregator, green_developer) = one_zone_in_2022()
     hour(t) = (Symbol(2022), :z1, :d1, t)

@@ -187,14 +187,6 @@ function is_better_result(new, saved, acceptable_duality_gap)
 end
 
 """
-Feasibility tolerance (about MW) of the lower level's second solve, tried when the first isn't
-optimal (set in `addsolvers_ipp!`). It's looser than the upper level's 1e-6, so a lower level isn't
-infeasible because its capacity, from an upper-level solution, is short of demand by rounding added
-up over constraints.
-"""
-const LOWER_RETRY_FEASIBILITY_TOL = 1e-4
-
-"""
 Build and solve the lower-level problem, first without the `lower_only` balance slacks and, if it's
 infeasible, again with them (see `solve_with_fallback`). The model is added to `jump_model`.
 

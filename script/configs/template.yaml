@@ -90,6 +90,7 @@ IPPGroup:
   #   max_bound_size: 0.9
   #   max_build: 500.0
   #   check_lower_dual: false
+  #   lower_retry_feasibility_tol: 1.0e-4
   #   # Lost load and curtailment: "never", "lower_only" (only in lower-level
   #   # solves that are infeasible without it) or "always"
   #   lost_load: "lower_only"

@@ -81,7 +81,7 @@ What changes:
 **Bounds from a lower level short of capacity.** With the years aligned, a year's first lower level has that year's load and the fleet left by the IPP's earlier retirements, so it can be short and need the `lower_only` slacks. Their costs then set its prices, and the McCormick bounds keep the upper level's prices near them although it has no shortage. In the integration run of 040f8a4 (job 20377782), undelivered exports in two 2022 time slots gave LMPs of up to \$1,282 and about \$144 million of extra revenue. So:
 - the iteration doesn't stop on a result with such bounds, whatever its gap; it solves the lower level again with the IPP's new plan, which has enough capacity;
 - a result without such bounds, if its gap is acceptable, replaces one with them, even if its gap is larger;
-- the lower level's retry solve has a feasibility tolerance of 1e-4, since the new plan can be short by rounding (about 2e-6 MW in the small WM test case), which would bring the slacks back.
+- the lower level's retry solve has a feasibility tolerance of 1e-4 (`mppdc.lower_retry_feasibility_tol`), since the new plan can be short by rounding (about 2e-6 MW in the small WM test case), which would bring the slacks back.
 
 ### Lost load and curtailment
 

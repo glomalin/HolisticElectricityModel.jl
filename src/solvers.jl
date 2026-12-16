@@ -56,7 +56,7 @@ function _initialize_optimizer_xpress()
     end
 end
 
-function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Xpress})
+function addsolvers_ipp!(ipp_solvers::Dict, solver_name::Val{:Xpress}, mppdc)
     ipp_solvers["solve_agent_problem_ipp_mppdc"] = JuMP.optimizer_with_attributes(
         () -> get_optimizer_for_solver(solver_name),
         # "Aggregate" => 0,
@@ -79,7 +79,7 @@ function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Xpress})
         # "Presolve" => 1,
         # "BarHomogeneous" => 1,
         # "OUTPUTLOG" => 0,
-        "FEASTOL" => LOWER_RETRY_FEASIBILITY_TOL,
+        "FEASTOL" => mppdc.lower_retry_feasibility_tol,
     )
 end
 
@@ -141,7 +141,7 @@ function _initialize_optimizer_gurobi()
     return optimizer
 end
 
-function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Gurobi})
+function addsolvers_ipp!(ipp_solvers::Dict, solver_name::Val{:Gurobi}, mppdc)
     ipp_solvers["solve_agent_problem_ipp_mppdc"] = JuMP.optimizer_with_attributes(
         () -> get_optimizer_for_solver(solver_name),
         "Aggregate" => 0,
@@ -163,7 +163,7 @@ function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Gurobi})
         () -> get_optimizer_for_solver(solver_name),
         "Presolve" => 1,
         "BarHomogeneous" => 1,
-        "FeasibilityTol" => LOWER_RETRY_FEASIBILITY_TOL,
+        "FeasibilityTol" => mppdc.lower_retry_feasibility_tol,
         # "OUTPUTLOG" => 0,
     )
 end
@@ -181,4 +181,9 @@ get_optimizer_for_solver(solver_name::Val{:Ipopt}) = _initialize_optimizer_ipopt
 get_optimizer_for_solver(solver_name::Val{:Xpress}) = _initialize_optimizer_xpress()
 get_optimizer_for_solver(solver_name::Val{:Gurobi}) = _initialize_optimizer_gurobi()
 
-addsolvers_ipp!(ipp_solvers::Dict, solver_name::Symbol) = addsolvers_ipp!(ipp_solvers, Val{solver_name}())
+"""
+Add the solvers the IPP's MPPDC needs to `ipp_solvers`, using `solver_name` (`:Gurobi` or `:Xpress`).
+`mppdc` (`MPPDCSettings`) gives the tolerance of the lower level's second solve, which each solver names differently.
+"""
+addsolvers_ipp!(ipp_solvers::Dict, solver_name::Symbol, mppdc) =
+    addsolvers_ipp!(ipp_solvers, Val{solver_name}(), mppdc)
