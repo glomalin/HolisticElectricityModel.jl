@@ -82,12 +82,14 @@ IPPGroup:
   # OPTIONAL: settings for the MPPDC iteration (MPPDCMERTransStorage), shown with their defaults.
   # Any setting left out keeps its default.
   # mppdc:
-  #   max_iter: 10
+  #   bound_rule: "supply_curve" # or "price"
+  #   decide_bound_sizes: [0.3, 0.08]
+  #   confirm_bound_size: 0.02
+  #   max_iter: 6
   #   preferred_duality_gap: 0.05
   #   acceptable_duality_gap: 0.2
-  #   initial_bound_size: 0.3
-  #   bound_adjust: 0.5
-  #   max_bound_size: 0.9
+  #   absolute_duality_gap: 0.25 # $/MWh of load
+  #   turnover_warning: 0.1 # fraction of capacity replaced, per year
   #   max_build: 500.0
   #   check_lower_dual: false
   #   lower_retry_feasibility_tol: 1.0e-4

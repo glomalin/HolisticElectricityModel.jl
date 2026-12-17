@@ -19,9 +19,11 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | 2. Behavior-preserving refactor of `ipp_group.jl` | 2a: #75, 2b: #78, 2c: #79 | 2a merged (integration check identical, job 20294776); 2b merged (integration check: same path, slightly different solutions, accepted; job 20298253); 2c merged (integration check identical, job 20358803) |
 | Lost load and curtailment in the dispatch both levels share | #80, merged | before the Years PR; changes results, so its own PR (step 3, item 2, moved earlier; see "Lost load and curtailment" below) |
 | Build both levels from the same years and data | #81, merged | changes results from the second year on, as expected (integration runs: jobs 20379839, 20379840; see "Years" below) |
-| Small WM test case | #82, merged | `test/small_wm_case.jl`: made-up inputs, solved with HiGHS and Ipopt in the test suite. Tests that the lower level's solution is feasible in the upper level, reproduces the 2023 failure below, and does a full run |
-| Best duality gap shared across IPPs and equilibrium iterations (#71) | in review | changes results only with `max_iterations > 1` (see "Repeated equilibrium iterations" below) |
-| 3. Robustness: make the failing years solve | not started | after #71; diagnosed (below) |
+| Small WM test case | #82, merged | `test/small_wm_case.jl`: made-up inputs, solved with open-source solvers in the test suite. Tests that the lower level's solution is feasible in the upper level, and does a full run |
+| Best duality gap shared across IPPs and equilibrium iterations (#71) | #84, merged | changes results only with `max_iterations > 1` (see "Repeated equilibrium iterations" below); integration check identical, job 20397302 |
+| 3a. Decide the IPP's plan with loose bounds, confirm it with tight ones | #85, in review | changes WM results (see "Deciding and confirming the plan" below) |
+| 3b. Robustness: what is left of the failing years | not started | after 3a's runs through 2030 (step 3 below) |
+| 3c. An adaptive bound on new capacity instead of `max_build` | not started | after 3a's net billing runs; changes WM results (see "`max_build`" below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
 | Storage as a subset of one technology set, instead of separate variables | #76 | issue; after #62. 2b's shared dispatch builder takes existing and new storage as two entries of one storage loop, a step towards it |
 | MPPDC with two or more IPPs: the upper level's strong-duality and reserve constraints are commented out | #77 | issue; 2b adds an error for 2+ IPPs until it's fixed |
@@ -151,6 +153,80 @@ Checks:
 
 **Order after step 2.** #71 and step 3 change results, so they come after the refactor, and one baseline serves it and #71. They are also simpler on the new structure: #71 is a change in one place in the now-short loop; the new bound windows (step 3, items 1 and 3) go in the single table-driven dual-window code from 2a; and curtailment (item 2) goes in the dispatch builder 2b shares between the levels.
 
+### Deciding and confirming the plan
+
+The bounds on the upper level's duals did two jobs that pull apart. Loose bounds let the IPP foresee its effect on prices, which a profit-maximizing investor should. Tight bounds make the McCormick relaxation, and so the prices, accurate, but leave the IPP a price taker. So each year now has two steps:
+
+1. **Decide.** Solve the upper level once per entry of `decide_bound_sizes` (default 0.3, 0.08). After each, the lower level gives the plan's least-cost prices and the IPP's profit at them. Keep the most profitable plan that meets load.
+2. **Confirm.** Hold that plan and solve the upper level once with 2% bounds (`confirm_bound_size`). It shows the whole problem solves at that plan, and gives the year's results. With capacity held, the objective is linear, and the envelopes are drawn around the plan instead of from 0 to `max_build`, so they're almost exact.
+
+**The bounds.** They used to be a percentage of each dual separately, and `[0, 100]` in \$/MW totals where a dual was 0. Now each hour has a price range, the price itself is bounded, and a generator's dual is bounded by its margin (price less cost) at the ends of the range. Prices can fall out of shortage but not go above what the costliest unit's cost allows. Two rules set the range (`bound_rule`):
+
+- `supply_curve` (default, until the rules are compared under net billing): how far the price moves along the supply curve if a fraction of supply is retired or built, so it covers the jump to the next unit's cost.
+- `price`: a percentage of the price.
+
+**Why these defaults.** On the small case extended to 2021–2026, with load growing 2% or 8% of 2021's load a year, compared with the best plan a local search found (which may not be the best there is):
+
+| Deciding solves | Profit, worst year | 2021 | 2022–2026 |
+|---|---|---|---|
+| 2% only (price taker) | 73% | 73% | 92–99% |
+| `price`, 0.3 then 0.08 | 82% | 82% | 92–99% |
+| `supply_curve`, 0.3 | 89% | 97% | 89–99% |
+| `supply_curve`, 0.3 then 0.08 | 97.5% | 98% | 98–99% |
+| `supply_curve`, 0.6 then 0.15 | 92% | 96% | 92–99% |
+
+These are from a prototype; more deciding solves didn't help. The bounds in the code differ from it in details (hours with little output, prices storage sets).
+
+**Why the plan is fixed when it's confirmed.** It's the plan the lower level has checked, and with capacity fixed the confirming solve is linear. Letting the plan adjust within tight bounds can still improve it, by dropping capacity that is retired and replaced in the same year. A deciding solve with tight bounds does that too, and its plan is compared with the others: try `decide_bound_sizes` of 0.3 then 0.02.
+
+**A plan's profit isn't a single number** (found in #85's review). The IPP's plans often sit at a step in the supply curve, where any price between two units' costs is optimal. The lower level returns one of them, so the checked profit that ranks the plans depends on the solver. On the six-year case, in \$M, with prices up to \$45/MWh (the costliest unit costs \$35):
+
+| Second deciding solve | 2021 | 2022 | 2023 | 2024 | 2025 | 2026 |
+|---|---|---|---|---|---|---|
+| 0.08: lowest to highest profit | 249–305 | 156–218 | 168–218 | 163–210 | 157–202 | 153–195 |
+| 0.02: lowest to highest profit | 189–310 | 160–222 | 161–220 | 165–212 | 160–205 | 155–197 |
+
+The same 2023 plan was scored at \$161M in one run and \$171M in another. Compared at the same end of the range, 0.02 is better in 2022 and 2024–2026. In 2021 and 2023 it is better at the highest prices and worse at the lowest.
+
+So a plan's profit is now taken at the optimal prices that earn the IPP the least, and the confirming solve is centered on those prices. That takes one more LP per plan, about the size of the lower level.
+
+> **Revisit: which optimal prices should count?** Decided for now on 2026-12-16 (#85), to be thought about again once the BA runs are in.
+>
+> - *Lowest profit (now).* Repeatable, and cautious: the IPP doesn't count on prices that favor it. But reported prices are then at the low end too, which lowers the IPP's revenue and may affect retail rates and other agents.
+> - *Highest profit.* Closer to the upper level, which picks the best prices its bounds allow. But where capacity only just meets load, nothing but a price cap limits it, so plans would be ranked partly by that cap.
+> - *The middle of the range,* or a rule from how real markets set prices at such steps.
+>
+> Not settled by this: the deciding solves still center their bounds on the prices the solver returned, so the plans themselves can still depend on the solver. To judge how much it matters, each try logs its profit at the lowest-profit prices and at the returned ones. On the small case it changed the plan chosen in 2022, with load growth of 2% and of 8%.
+
+The comparison under "Why these defaults" has the same weakness.
+
+**What to check at the BA level**, in the retail scenario through 2030: that every year solves, the profit each try promises against what it earns at least-cost prices, and run time (an upper-level solve takes 10–20 minutes). Also compare the plans with VIU's. Profit-seeking should change them, but they should be reasonable; a warning marks a year that replaces more than `turnover_warning` (10%) of the IPP's capacity, where what's replaced is the smaller of what's retired and built. In comparing, note that:
+
+- VIU also turns over a third of the fleet in 2021 (10.2 GW built, 10.7 GW retired), as the model adjusts from the input fleet.
+- WM's `max_build` of 500 MW per technology and zone binds, and VIU has no such limit. In the 349f957 WM run, onshore wind builds exactly 500 MW in all six zones in 2021.
+
+**First BA runs** (828745f, retail credit for excess PV, through 2030; details on #85). With `price` bounds, every year solved. The two `supply_curve` runs stopped in 2025 because no plan could be confirmed, though the gaps were only \$6–11M.
+
+- *Why.* The gap was judged only as a fraction of the lower level's cost, which is net of tax credits. That cost falls from about \$1.7B in 2021 to near zero in 2025, and is negative after that.
+- *Fix.* A gap of at most `absolute_duality_gap` (\$0.25 per MWh of customers' load, about 1% of 2025's average price) is now accepted, whatever it is as a fraction. The rejected 2025 plans were at \$0.02–0.11/MWh, and the failures with the old bounds that weren't from this, at \$0.8–0.9/MWh. The fractions (5% and 20%) stay.
+- *The gap itself.* Most of it came from the confirming solve's envelopes, which still spanned 0 to `max_build` though the plan was fixed. Drawn around the plan, they take the small case's gap from 0.2–0.5% to almost 0. So the gap is now mostly a check on the numerics, and `absolute_duality_gap` a safety net.
+- *Which rule.* Both stay for now. `price` did better here, but that's one case, with full retail credit. Compare them under net billing (`ExcessMarginalCost`), where customers adopt about 40% as much PV over 2021–2025. Net billing is also part of the test scenarios from here on.
+
+**`max_build`: to be replaced by a bound that adapts, in its own PR (3c).** It now only affects the deciding solves, where it does two jobs:
+
+- *A bound the McCormick envelopes need.* Each envelope spans p_star's capacity from 0 to its upper bound, and the wider it is, the looser the relaxation. This one shouldn't limit the plan.
+- *A limit on how fast the IPP can build.* 500 MW is 57% of the smallest zone's 2021 peak load and 6% of the largest's. In the `price` run above, 37% of new generation and 30% of new storage is in technology-zones at the limit. VIU has none, and builds up to 3,000 MW of one technology in one zone in a year.
+
+The proposal, for the first job:
+
+1. Start wide: a share of the *region's* peak load. A share of the zone's would still limit plans; VIU builds wind equal to twice p133's peak in 2021.
+2. Before the next deciding solve, set each technology and zone's bound from the latest plan: a multiple of what it built, with a minimum. About half of them build nothing, so their envelopes get much tighter.
+3. If a plan reaches a bound, widen that bound and solve again.
+
+It comes after the net billing runs, because it changes the plans that are decided, which would confuse the comparison of the two rules. Those runs will also show how often `max_build` still binds. To settle then: the shares and multiples, whether retirements need the same, and whether the first, wide solve works at the BA level (on the small case, 5,000 MW made four of the six second deciding solves fail).
+
+A real limit on how fast the IPP can build (the second job) is a separate choice. It should come from data and apply to VIU too.
+
 ### Step 3: robustness
 
 Step 1 is what made this diagnosis possible. Results from the four runs on #68's branch, finished 2026-12-09:
@@ -176,7 +252,7 @@ These runs used #68's branch before the IIS files were written one constraint pe
 
 Changes to consider, in order:
 
-1. **Replace `U_if_zero = 100`** with a bound based on the data. Candidates: the largest value of the same term's duals over all indices, times `1 + bound_size` (perhaps per representative day, since day weights scale the duals); the largest cost coefficient in the dual-feasibility constraints; a value of lost load. Also give the relative windows `[p(1−b), p(1+b)]` an absolute floor, so a small nonzero dual doesn't get a near-zero window. The terms' lower-level constraints are all `≥` in a minimization, so the duals are nonnegative, and `abs` only turns tiny negative solver noise into tiny positive values with near-zero windows; treat values below a tolerance as 0.
+1. **Replace `U_if_zero = 100`** with a bound based on the data. Done in 3a, through the price ranges. The candidates had been: the largest value of the same term's duals over all indices, times `1 + bound_size` (perhaps per representative day, since day weights scale the duals); the largest cost coefficient in the dual-feasibility constraints; a value of lost load. Also give the relative windows `[p(1−b), p(1+b)]` an absolute floor, so a small nonzero dual doesn't get a near-zero window. The terms' lower-level constraints are all `≥` in a minimization, so the duals are nonnegative, and `abs` only turns tiny negative solver noise into tiny positive values with near-zero windows; treat values below a tolerance as 0.
 2. **Give the surplus somewhere to go**, the cause of the `max_build = 500` failures.
    - Utility-scale resources should be curtailable; customer PV should not be, at least by default. But in the failing hours the IPPs' generation is already at zero, so curtailing it alone doesn't help: the surplus is DG, fixed imports (`eximport_my`) and, in scenario-3, green-tech subscriptions. First, measure how much of the surplus each makes up. Decided: green-tech subscription output is utility-scale, so it is curtailable.
    - More storage: possible once item 1 fixes the `max_build = 5000` failure.
@@ -186,7 +262,7 @@ Changes to consider, in order:
    - Also allow unserved load at a configurable value of lost load, even though no IIS so far shows a shortfall.
    - Curtailment and lost load are done first, in their own PR before the Years PR.
    The windows also set prices, so wider isn't free. When every unit is at full output, any price at or above the costliest unit's cost fits the dispatch, and the IPP picks the highest its windows allow. A unit's margin can be at most `1 + bound_size` times its lower-level margin, so the unit with the smallest positive margin sets the limit. In the b2fa95f WM run (20:00 on d232, 2022), least-cost dispatch gives \$117.40/MWh. A p131 gas-ct that costs \$61.18 then allows at most 61.18 + 1.3 × (117.40 − 61.18) = \$134.27, which is the LMP. Check prices against least-cost dispatch when changing the windows.
-3. When the upper level stays infeasible, reset to wide bounds instead of reusing stale ones. Repeated equilibrium iterations need this too (see "Repeated equilibrium iterations").
+3. When the upper level stays infeasible, reset to wide bounds instead of reusing stale ones. Done in 3a: earlier years' duals are never reused, and while no plan meets load, a failed solve is tried again with bounds twice as wide. Repeated equilibrium iterations need this too (see "Repeated equilibrium iterations").
 4. Gurobi `NumericFocus` and scaling settings for the MPPDC solves; coefficients reached about 1e15 in #62.
 5. Only if needed: bound the duals using the lower-level dual problem, e.g. an interior (barrier) solution, or optimization-based bound tightening.
 

@@ -37,7 +37,13 @@ end
     # the same checks as the IPPGroup.mppdc config section, including those across settings
     ipp_options(; settings...) = IPPOptions(MPPDCMERTransStorage(), Dict(); mppdc = MPPDCSettings(; settings...))
     @test ipp_options(max_build = 1000.0).mppdc.max_build == 1000.0
-    @test_throws r"bound_adjust: 1.0 is not > 0 and < 1" ipp_options(bound_adjust = 1.0)
+    @test_throws r"decide_bound_sizes: 0.0 is not > 0" ipp_options(decide_bound_sizes = [0.3, 0.0])
+    @test_throws r"decide_bound_sizes: must have at least one entry" ipp_options(decide_bound_sizes = Float64[])
+    # sizes this wide are allowed, with a warning
+    @test_logs (:warn, r"decide_bound_sizes has sizes above 1.0: 1.5\.") ipp_options(decide_bound_sizes = [1.5, 0.3])
+    @test_logs (:warn, r"confirm_bound_size \(0.2\) is above 0.1") ipp_options(confirm_bound_size = 0.2)
+    @test_logs ipp_options()  # none with the defaults
+    @test_throws r"max_iter \(1\) is less than the number of decide_bound_sizes \(2\)" ipp_options(max_iter = 1)
     @test_throws r"acceptable_duality_gap \(0.2\) is less than preferred_duality_gap \(0.3\)" ipp_options(
         preferred_duality_gap = 0.3,
     )
@@ -234,9 +240,6 @@ end
     @test saved(y2022, :lost_load, :z1, :d1, :t1) == 3.0
     @test saved(y2022, :curtail_dg, :z1, :d1, :t1) == 0.0  # not in the model
     @test saved(y2021, :lost_load, :z1, :d1, :t1) == 0.0   # outside the window: untouched
-
-    HEM.save_balance_slacks!(saved, nothing, model_data)
-    @test saved(y2022, :lost_load, :z1, :d1, :t1) == 0.0
 end
 
 @testset "remaining_existing_capacity" begin
@@ -284,57 +287,69 @@ end
     @test countlines(path) == n > 100
 end
 
-@testset "is_better_result" begin
-    normal(gap) = (; gap, used_fallback = false)
-    fallback(gap) = (; gap, used_fallback = true)
-    better(new, best) = HEM.is_better_result(new, best, 0.2)
-
-    # the smaller gap wins
-    @test better(normal(0.03), normal(0.04)) && !better(normal(0.04), normal(0.03))
-    @test better(fallback(0.03), fallback(0.04)) && !better(fallback(0.04), fallback(0.03))
-    # but not over a result whose lower level didn't need the lower_only slacks...
-    @test better(normal(0.1), fallback(0.03)) && !better(fallback(0.03), normal(0.1))
-    # ...unless that one's gap isn't acceptable (Inf is the value before any result)
-    @test !better(normal(0.3), fallback(0.03)) && better(fallback(0.03), normal(0.3))
-    @test better(fallback(0.3), normal(Inf))
+@testset "starting_price: prices that only a shortage or surplus sets start from a limit" begin
+    # units and slacks set prices of -20 to 40; storage losses (rte 0.8) stretch that to -25 to 50
+    start(price) = HEM.starting_price(price, -20.0, 40.0, 0.8)
+    @test start.([-25.0, -20.0, 0.0, 40.0, 50.0]) == [-25.0, -20.0, 0.0, 40.0, 50.0]
+    @test start.([-25.1, 50.1, 10_000.0]) == [-20.0, 40.0, 40.0]
+    # above 0, losses lower the price by charging: at 10, a surplus hour can be worth 8
+    @test HEM.starting_price.([8.0, 7.9], 10.0, 40.0, 0.8) == [8.0, 10.0]
 end
 
-@testset "check_mppdc_result" begin
-    settings = MPPDCSettings()
+@testset "costliest_used and cheapest_spare" begin
+    # cost, used and spare; the last two have no capacity
+    curve = [
+        (cost = 10.0, used = 50.0, spare = 0.0), (cost = 30.0, used = 10.0, spare = 20.0), (cost = 20.0, used = 40.0, spare = 5.0),
+        (cost = 0.0, used = 0.0, spare = 0.0), (cost = 99.0, used = 1e-9, spare = 1e-9),
+    ]
+    @test HEM.costliest_used(curve, -1.0) == 30.0
+    @test HEM.cheapest_spare(curve, -1.0) == 20.0
+    @test HEM.costliest_used(curve[4:5], -1.0) == HEM.cheapest_spare(curve[4:5], -1.0) == -1.0
+end
+
+@testset "judge_gap: a gap is judged by its fraction, unless it's small in \$/MWh" begin
+    settings = MPPDCSettings(preferred_duality_gap = 0.05, acceptable_duality_gap = 0.2, absolute_duality_gap = 0.25)
+    judge(relative, per_mwh) = HEM.judge_gap((; relative, per_mwh), settings)
+    @test judge.([0.05, 0.2, 0.21], 1.0) == [:preferred, :acceptable, :too_large]
+    # when the lower level's cost is near or at zero
+    @test judge.([0.21, 15.0, Inf, NaN], 0.25) == fill(:preferred, 4)
+    @test judge(15.0, 0.26) == :too_large
+end
+
+@testset "supply_curve_range" begin
+    # 100 MW in use out of 180; the limits on any price are -5 and 90
+    curve = [
+        (cost = 10.0, used = 50.0, spare = 0.0),
+        (cost = 20.0, used = 40.0, spare = 10.0),
+        (cost = 30.0, used = 10.0, spare = 20.0),
+        (cost = 60.0, used = 0.0, spare = 50.0),
+    ]
+    range(change; price = 30.0) = HEM.supply_curve_range(curve, price, change, -5.0, 90.0)
+    @test range(5.0) == (30.0, 30.0)
+    # building 15 MW displaces the $30 unit and some of the $20 one; retiring it calls on the $30 one
+    @test range(15.0) == (20.0, 30.0)
+    @test range(40.0) == (20.0, 60.0)
+    # more than the units in use or spare: up to the limits
+    @test range(90.0) == (10.0, 90.0)
+    @test range(101.0) == (-5.0, 90.0)
+    # a shortage price can fall, but nothing raises it
+    @test range(5.0; price = 10_000.0) == (30.0, 10_000.0)
+end
+
+@testset "an upper level that doesn't solve stops the run with an IIS" begin
     out_dir = mktempdir()
-    check(model, gap, ever_solved; used_fallback = false) =
-        HEM.check_mppdc_result(model, (; gap, used_fallback), ever_solved, settings, :ipp1, Symbol("2025"), out_dir)
-
-    optimal = model_with_status(MOI.OPTIMAL)
-    infeasible = model_with_status(MOI.INFEASIBLE_OR_UNBOUNDED)
-
-    # accepted: info within the preferred gap, warnings otherwise
-    @test_logs (:info, r"solved with duality gap 0.03 ≤ preferred 0.05") check(optimal, 0.03, true)
-    @test_logs (:warn, r"accepted with duality gap 0.1, above preferred 0.05") check(optimal, 0.1, true)
-    @test_logs (:warn, r"accepted") (:warn, r"Results are from the earlier iteration") check(
-        infeasible, 0.1, true,
-    )
-
-    @test_logs (:info, r"solved") (:warn, r"lower level that needed the lower_only slacks") check(
-        optimal, 0.03, true; used_fallback = true,
-    )
-
-    # gap too large, last solve optimal: error, no IIS
-    @test_throws r"best gap 0.5 > acceptable 0.2" check(optimal, 0.5, true)
+    problem = (; p_star = :ipp1, year = Symbol("2025"), export_file_path = out_dir)
+    @test_throws r"IPP ipp1 in 2025: no plan meets load\.$" HEM.fail(problem, model_with_status(MOI.OPTIMAL), "no plan meets load")
     @test isempty(readdir(out_dir))
 
-    # gap too large, last solve infeasible: the IIS is written to the output directory and the
-    # error says where
     iis_path = joinpath(out_dir, "iis_ipp_ipp1_2025.txt")
     @test_logs (:warn, r"Computing the IIS") (:warn, r"1 × too_big") match_mode = :any begin
-        @test_throws Regex("did not solve in any of 10 iterations.*IIS written to \\Q$(iis_path)\\E") check(
-            infeasible_model(), 100.0, false,
-        )
+        @test_throws Regex("no plan worked.*IIS written to \\Q$(iis_path)\\E") HEM.fail(problem, infeasible_model(), "no plan worked")
     end
     @test isfile(iis_path)
 
     # an error while computing the IIS is logged and doesn't replace the MPPDC error
     @test_logs (:warn, r"Could not compute the IIS") match_mode = :any begin
-        @test_throws r"did not solve in any of 10 iterations" check(Model(), 100.0, false)
+        @test_throws r"no plan worked" HEM.fail(problem, Model(), "no plan worked")
     end
 end

@@ -1,8 +1,8 @@
 # A small made-up wholesale market (WM) case: the input files, and the agents set up on them.
 # Include this file from tests that need a WM run or its MPPDC models.
 
+using Clarabel
 using HiGHS
-using Ipopt
 using JuMP
 using HolisticElectricityModel
 const HEM = HolisticElectricityModel
@@ -164,13 +164,24 @@ function small_wm_case(; mppdc...)
         "output_flag" => false,
         "primal_feasibility_tolerance" => mppdc_settings.lower_retry_feasibility_tol,
     )
-    # HiGHS doesn't finish on the upper level because of its quadratic capacity-market revenue
-    ipopt = optimizer_with_attributes(Ipopt.Optimizer, "print_level" => 0, "sb" => "yes")
+    # For the upper level, whose capacity-market revenue is quadratic. HiGHS doesn't finish on it, and Ipopt
+    # doesn't always converge.
+    clarabel = optimizer_with_attributes(
+        Clarabel.Optimizer,
+        "verbose" => false,
+        # at the default 1e-8, it calls some tightly bounded upper levels infeasible that HiGHS solves
+        "tol_infeas_abs" => 1e-12,
+        "tol_infeas_rel" => 1e-12,
+        # at the default 1e-8, it stops just short of optimal on a few
+        "tol_feas" => 1e-7,
+        "tol_gap_abs" => 1e-7,
+        "tol_gap_rel" => 1e-7,
+    )
     hem_opts = HEMOptions(WM(), DERAdoption(), NullUseCase(), DERAggregation())
     ipp_opts = IPPOptions(
         MPPDCMERTransStorage(),
         Dict(
-            "solve_agent_problem_ipp_mppdc" => ipopt,
+            "solve_agent_problem_ipp_mppdc" => clarabel,
             "solve_agent_problem_ipp_mppdc_mccormic_lower" => highs,
             "solve_agent_problem_ipp_mppdc_mccormic_lower_presolve" => highs_retry,
         );

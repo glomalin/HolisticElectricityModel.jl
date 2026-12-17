@@ -8,7 +8,7 @@
 # defined once.
 
 """
-A check on the value of a config setting: [`OneOf`](@ref), [`InRange`](@ref) or [`IsDir`](@ref).
+A check on the value of a config setting: [`OneOf`](@ref), [`InRange`](@ref), [`EachOf`](@ref) or [`IsDir`](@ref).
 Each check validates a value (`check_value`) and describes itself for the docs (`describe_check`).
 """
 abstract type ConfigCheck end
@@ -31,6 +31,11 @@ struct InRange <: ConfigCheck
 end
 InRange(min, max; open_min::Bool = false, open_max::Bool = false) = InRange(min, max, open_min, open_max)
 
+"The value must be a list with at least one entry, each passing `check`."
+struct EachOf <: ConfigCheck
+    check::ConfigCheck
+end
+
 "The value must be an existing directory."
 struct IsDir <: ConfigCheck end
 
@@ -48,6 +53,12 @@ function check_value(c::InRange, value)
     return nothing
 end
 
+function check_value(c::EachOf, values)
+    isempty(values) && return "must have at least one entry"
+    problems = filter(!isnothing, [check_value(c.check, v) for v in values])
+    return isempty(problems) ? nothing : join(problems, ", ")
+end
+
 check_value(::IsDir, value) = isdir(value) ? nothing : "$(repr(value)) is not an existing directory"
 
 describe_check(c::OneOf) = join(("`$(v)`" for v in c.values), ", ")
@@ -60,6 +71,7 @@ function describe_check(c::InRange)
     isnothing(c.max) || push!(limits, "$(c.open_max ? "<" : "≤") $(c.max)")
     return join(limits, " and ")
 end
+describe_check(c::EachOf) = "a list, each entry $(describe_check(c.check))"
 describe_check(::IsDir) = "an existing directory"
 
 """
