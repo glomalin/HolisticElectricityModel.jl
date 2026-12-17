@@ -1401,7 +1401,8 @@ function energy_profit(WMDER_IPP, ipp, p_star, model_data, delta_t, customers, d
             ) +
             # the balance slacks' limits, like the other IPPs' capacity limits above
             balance_slack_dual_objective(WMDER_IPP, slacks, model_data, y) -
-            # part of the item below is from revenue linearization (the part without p_star), part is from cost of p_star
+            # Every IPP's dispatch cost. The other IPPs' is the last part of the revenue linearization; p_star's
+            # is its own cost. (Revenue is what load pays, less what the other IPPs and the lines earn.)
             (
                 sum(
                     model_data.omega(d) * delta_t *

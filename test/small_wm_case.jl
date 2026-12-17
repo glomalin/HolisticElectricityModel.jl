@@ -164,7 +164,8 @@ function small_wm_case(; mppdc...)
         "output_flag" => false,
         "primal_feasibility_tolerance" => mppdc_settings.lower_retry_feasibility_tol,
     )
-    # HiGHS doesn't finish on the upper level because of its quadratic capacity-market revenue
+    # For the upper level, whose capacity-market revenue is quadratic. HiGHS doesn't finish on it, and Ipopt
+    # doesn't always converge.
     clarabel = optimizer_with_attributes(
         Clarabel.Optimizer,
         "verbose" => false,

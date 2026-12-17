@@ -104,6 +104,24 @@ slack_modes(mode) = (;
     end
 end
 
+@testset "the bounds leave room for the prices and duals of a nearby plan: $year" for year in 2021:2023
+    case = small_wm_case()
+    (; ipp, model_data) = case
+    start_year!(case, year)
+    ipp.x_C_cumu(:ipp1, :gas, :z1, :) .= 20.0  # enough capacity for every year
+    bounds(size) = HEM.mccormick_bounds(
+        solve_lower(case), ipp, :ipp1, model_data, SMALL_WM_DELTA_T; rule = "supply_curve", size,
+    )
+    loose, tight = bounds(0.3), bounds(1e-4)
+    # enough new PV and storage to change the prices
+    for z in model_data.index_z
+        ipp.x_C_cumu(:ipp1, :upv, z, :) .+= 10.0
+        ipp.x_stor_C_cumu(:ipp1, :battery, z, :) .+= 10.0
+    end
+    @test termination_status(solve_upper_at_current_plan(case, loose)) == OPTIMAL
+    @test termination_status(solve_upper_at_current_plan(case, tight)) == INFEASIBLE
+end
+
 @testset "a lower level short of capacity solves with lost load" begin
     case = small_wm_case()
     start_year!(case, 2021)
@@ -166,9 +184,8 @@ mppdc_problem(case, year) = (;
     start_year!(case, 2022)
     problem = mppdc_problem(case, 2022)
     tries = HEM.decide_plan(problem)
-    # the tries differ, so there is something to choose
     @test length(tries) == 2
-    @test !isapprox(tries[1].profit, tries[2].profit; rtol = 1e-3)
+    @test !isapprox(tries[1].profit, tries[2].profit; rtol = 1e-3)  # so there is something to choose
     best = argmax(t -> t.profit, tries)
     # the checked profit leaves out what the upper level's bounds let it add to prices
     @test best.profit < objective_value(best.upper)
@@ -176,7 +193,8 @@ mppdc_problem(case, year) = (;
     @test HEM.confirm_plan(problem, tries) === best
     @test sum(ipp.x_C_my(Symbol(2022), :ipp1, k, z) for k in ipp.index_k_new, z in model_data.index_z) ≈
           sum(value, best.upper[:x_C]) atol = 0.05
-    prices = HEM.lower_level_prices(solve_lower(case), model_data, SMALL_WM_DELTA_T)
+    # (solving the lower level again could give other prices: at a step in the supply curve, a range is optimal)
+    prices = HEM.lower_level_prices(best.lower, model_data, SMALL_WM_DELTA_T)
     for ((y, z, d, t), price) in prices
         @test ipp.LMP_my(y, z, d, t) ≈ price atol = 0.02 * max(abs(price), 10) + 1e-3
     end
@@ -187,24 +205,47 @@ mppdc_problem(case, year) = (;
     @test_throws r"no plan meets load" HEM.confirm_plan(problem, [short])
 end
 
-@testset "log_turnover" begin
+@testset "plans that can't be decided or confirmed stop the run" begin
+    # the IPP can't build enough for twice the load, however wide the bounds
+    case = small_wm_case(; max_build = 1.0, decide_bound_sizes = [0.3], max_iter = 2)
+    start_year!(case, 2021)
+    case.customers.d_my.values .*= 2
+    @test_logs (:info, r"bounds of size 0.3") (:info, r"bounds of size 0.6") match_mode = :any begin
+        @test_throws r"did not solve in any of 2 tries" HEM.decide_plan(mppdc_problem(case, 2021))
+    end
+
+    # no gap is acceptable, so each plan is tried with wider bounds, and then the next plan is
+    case = small_wm_case(; preferred_duality_gap = 1e-12, acceptable_duality_gap = 1e-12)
+    start_year!(case, 2022)
+    problem = mppdc_problem(case, 2022)
+    tries = HEM.decide_plan(problem)
+    first_, second = sort(tries; by = t -> -t.profit)
+    attempts = [(:warn, Regex("try $(t.number)'s plan \\(bound size $(size),")) for t in (first_, second) for size in (0.02, 0.04, 0.08)]
+    @test_logs attempts... match_mode = :any begin
+        @test_throws r"none of 2 plans could be confirmed" HEM.confirm_plan(problem, tries)
+    end
+end
+
+@testset "log_turnover warns about capacity replaced, per year" begin
     case = small_wm_case()
     (; ipp, model_data) = case
-    model_data.index_y.elements = [Symbol(2021)]
-    existing = sum(ipp.x_E_my(:ipp1, z, k) for k in ipp.index_k_existing, z in model_data.index_z) +
-               sum(ipp.x_stor_E_my(:ipp1, z, s) for s in ipp.index_stor_existing, z in model_data.index_z)
     problem = mppdc_problem(case, 2021)
+    fleet = sum(ipp.x_E_my(:ipp1, z, k) for k in ipp.index_k_existing, z in model_data.index_z) +
+            sum(ipp.x_stor_E_my(:ipp1, z, s) for s in ipp.index_stor_existing, z in model_data.index_z)
+    function plan!(year; built, retired)
+        model_data.index_y.elements = [year]
+        ipp.x_C_my(year, :ipp1, :gas, :z1, :) .= built * fleet
+        ipp.x_R_my(year, :ipp1, :gas, :z1, :) .= retired * fleet
+    end
+
     # builds alone, as for load growth, replace nothing
-    ipp.x_C_my(Symbol(2021), :ipp1, :gas, :z1, :) .= 0.3 * existing
-    @test_logs (:info, r"retires 0.0% of its capacity and builds 30.0%, so it replaces 0.0%") HEM.log_turnover(problem, 0.05)
-    ipp.x_R_my(Symbol(2021), :ipp1, :gas, :z1, :) .= 0.1 * existing
-    @test_logs (:info, r"replaces 10.0% in 1 year") HEM.log_turnover(problem, 0.15)
-    @test_logs (:warn, r"replaces 10.0% in 1 year\(s\). That is a lot") HEM.log_turnover(problem, 0.05)
-    # the warning level is per year, so it goes further in a run that skips years
-    model_data.index_y.elements = [Symbol(2023)]
+    plan!(Symbol(2021); built = 0.3, retired = 0.0)
+    @test_logs (:info, r"builds 30.0%, so it replaces 0.0%") HEM.log_turnover(problem, 0.05)
+    plan!(Symbol(2021); built = 0.3, retired = 0.1)
+    @test_logs (:warn, r"replaces 10.0% in 1 year\(s\). That is a lot") HEM.log_turnover(problem, 0.06)
+    # in a run that skips 2022, 2023 covers two years
     model_data.index_y_fix.elements = [Symbol(2021), Symbol(2023)]
-    ipp.x_C_my(Symbol(2023), :ipp1, :gas, :z1, :) .= 0.1 * existing
-    ipp.x_R_my(Symbol(2023), :ipp1, :gas, :z1, :) .= 0.1 * existing
+    plan!(Symbol(2023); built = 0.3, retired = 0.1)
     @test_logs (:info, r"replaces 10.0% in 2 year") HEM.log_turnover(problem, 0.06)
 end
 

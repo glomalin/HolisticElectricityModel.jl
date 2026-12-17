@@ -50,7 +50,7 @@ Each simulation year has two steps:
     "The duality gap above which a plan isn't confirmed. If no plan is, the run stops with an error. Must be at least `preferred_duality_gap`."
     acceptable_duality_gap::Float64 = 0.2
     "Warn if the IPP replaces more than this fraction of its capacity per year. What it replaces is the smaller of what it retires and what it builds, so building for load growth doesn't count. If the run skips years, the fraction is multiplied by the years since the last one. It's only a warning: it doesn't limit the plan."
-    turnover_warning::Float64 = 0.25
+    turnover_warning::Float64 = 0.1
     "Upper bound (MW) on the cumulative new capacity, per technology and zone, that the IPP being optimized can build over the look-ahead window."
     max_build::Float64 = 500.0
     "Also solve the hand-written dual of each lower-level problem and warn if its objective differs from the lower level's. A check of the dual algebra that the upper level's dual-feasibility constraints repeat; it costs a second lower-level solve."

@@ -84,7 +84,8 @@ end
 """
 Check the plan in the solved `upper` level: make it the IPP's plan in `ipp`, and solve the lower level with it.
 Returns a try: its `number`, the `upper` and `lower` models, whether the plan `meets_load` (without the
-`lower_only` slacks), and the IPP's `profit` at the lower level's prices, `-Inf` if it doesn't meet load.
+`lower_only` slacks), and the IPP's `profit`, `-Inf` if it doesn't meet load. The profit is from the energy market,
+at the lower level's prices, and the capacity market, less fixed costs (see `profit_at_lower_level`).
 """
 function check_plan(problem, upper, number, size)
     (; ipp, p_star, model_data, delta_t, agents) = problem
@@ -184,16 +185,20 @@ function solve_upper(problem, bounds; plan = nothing)
     return upper
 end
 
-"The variables of p_star's plan in the upper level: what it retires and builds each year."
+"The variables of p_star's plan in the upper level: what it retires and builds each year. The other IPPs' plans are fixed inputs."
 const PLAN_VARIABLES = (:x_R, :x_C, :x_stor_R, :x_stor_C)
 
-"How far (MW) `hold_plan!` lets each retirement and build move, so rounding doesn't make a plan that just meets load infeasible."
+"""
+How far (MW) `hold_plan!` lets each retirement and build move. It's a precaution: a plan that only just meets load can
+be short by rounding added up over constraints, as the lower level has been (see `lower_retry_feasibility_tol`),
+and the upper level has no lost load to cover it. The small test case solves without it.
+"""
 const HELD_PLAN_TOL = 1e-3
 
 "Hold the plan in `upper` to the one in the solved upper level `plan`."
 function hold_plan!(upper, plan)
     for name in PLAN_VARIABLES, i in eachindex(upper[name])
-        # what the IPP can't build or retire is already fixed
+        # already fixed at 0: what p_star can't retire (nuclear, and the DER aggregator's PV and storage)
         is_fixed(upper[name][i]) && continue
         mw = value(plan[name][i])
         set_lower_bound(upper[name][i], max(0.0, mw - HELD_PLAN_TOL))
@@ -217,8 +222,9 @@ function price_difference(upper, lower, model_data, delta_t)
 end
 
 """
-p_star's profit from the plan in the solved `upper` level, with the dispatch and prices of `lower`, the lower
-level solved with that plan: the upper level's objective, without the freedom its bounds leave it.
+p_star's profit from the plan in the solved `upper` level: the upper level's objective, but with the energy prices
+and dispatch of `lower`, the lower level solved with that plan. So the upper level's bounds don't affect it. The
+capacity market is the same in both, since the plan alone decides its price (see `capacity_profit`).
 """
 function profit_at_lower_level(
     upper, lower, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer,

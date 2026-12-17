@@ -42,6 +42,9 @@ const PRICE_MARGIN_FLOOR = 10.0
 "The `supply_curve` rule's margin around the costs at the ends of its range, or the bound size if that's smaller."
 const SUPPLY_CURVE_MARGIN = 0.1
 
+"Zones whose prices differ by less than this (\$/MWh) have the same price."
+const SAME_PRICE_TOL = 1e-4
+
 """
 The range each zone's price can move in, in each hour, as a `DualWindow` in \$/MWh indexed by (y, z, d, t).
 
@@ -51,56 +54,51 @@ The range each zone's price can move in, in each hour, as a `DualWindow` in \$/M
   (see `supply_curve_range`), plus a margin of `size` or `SUPPLY_CURVE_MARGIN`, whichever is smaller.
   This covers the price's jump to the next unit's cost.
 
-Units' costs and the `always` balance slacks limit the range (see `price_limits`). Only a `lower_only` slack
-can put a price outside those limits, and it isn't available in the upper level. So with either rule:
-- a shortage price can fall as far as the cost of the costliest unit running;
-- a surplus price can rise as far as the cost of the cheapest unit with spare output.
+Some prices are higher or lower than any unit, storage or `always` balance slack can set (see `price_limits`).
+They come from a shortage or surplus, which only a `lower_only` slack can serve, and the upper level doesn't have
+those. So with either rule, such a price starts from the nearest limit instead:
+- a shortage price can fall as far as the cost of the costliest unit running, or further by the `supply_curve` rule;
+- a surplus price can rise as far as the cost of the cheapest unit with spare output, or further by that rule.
+
+They are told by the price, not by which hours use a slack, because storage and transmission carry a shortage
+price to hours and zones that use none.
 """
 function price_ranges(lower, prices, ipp, model_data; rule, size)
     empty_range(name) = initialize_param(
         name, deepcopy(model_data.index_y), model_data.index_z, model_data.index_d, model_data.index_t,
     )
     L, U = empty_range("price_L"), empty_range("price_U")
+    # For the "price" rule, the margin is the whole range; for "supply_curve", it's added to the range from the curve.
     margin = rule == "price" ? size : min(size, SUPPLY_CURVE_MARGIN)
     widen(price) = margin * max(abs(price), PRICE_MARGIN_FLOOR)
     for y in model_data.index_y
         units = Dict(z => zone_units(ipp, model_data, y, z) for z in model_data.index_z)
         floor, cap = price_limits(lower, units, model_data)
-        # storage can set a price above the cost of what charged it, by its losses
-        shortage_price = cap / lowest_round_trip_efficiency(ipp, y, model_data)
+        # Storage can charge at the cap, and its losses then set a higher price when it discharges.
+        shortage_above = cap / lowest_round_trip_efficiency(ipp, y, model_data)
         for d in model_data.index_d
-            output = Dict(
-                (u.p, u.k, z, t) => value(lower[u.output][y, u.p, u.k, z, d, t])
-                for z in model_data.index_z for u in units[z] for t in model_data.index_t
+            curves = Dict(
+                (z, t) => supply_curve(lower, units[z], d, t) for z in model_data.index_z, t in model_data.index_t
             )
-            mean_output(z) =
-                sum(output[u.p, u.k, z, t] for u in units[z], t in model_data.index_t) / length(model_data.index_t)
+            hourly_output(zones, t) = sum(u.used for z in zones for u in curves[z, t])
             for t in model_data.index_t, z in model_data.index_z
                 price = prices[y, z, d, t]
-                # zones with the same price share a supply curve, since their units compete
-                area = [zz for zz in model_data.index_z if abs(prices[y, zz, d, t] - price) < 1e-4]
-                curve = [
-                    let used = output[u.p, u.k, zz, t]
-                        (cost = u.cost(d, t), used = used, spare = u.available(d, t) - used)
-                    end for zz in area for u in units[zz]
-                ]
+                # Zones with the same price act as one market, so their units share a supply curve.
+                market = [zz for zz in model_data.index_z if abs(prices[y, zz, d, t] - price) < SAME_PRICE_TOL]
+                curve = reduce(vcat, curves[zz, t] for zz in market)
+                start = price > shortage_above ? cap : max(price, floor)
 
-                # how far the price can move, before the margin
                 low, high = if rule == "supply_curve"
                     # in an hour with little output, change supply by a share of the day's mean
-                    change = size * max(sum(u.used for u in curve), sum(mean_output, area))
-                    supply_curve_range(curve, price, change, floor, cap)
-                elseif price > shortage_price
-                    (costliest_used(curve, cap), cap)
-                elseif price < floor
-                    (floor, cheapest_spare(curve, floor))
+                    mean_output = sum(hourly_output(market, tt) for tt in model_data.index_t) / length(model_data.index_t)
+                    change = size * max(hourly_output(market, t), mean_output)
+                    supply_curve_range(curve, start, change, floor, cap)
+                elseif start != price # a shortage or surplus
+                    min(start, costliest_used(curve, start)), max(start, cheapest_spare(curve, start))
                 else
-                    (price, price) # the margin does the rest
+                    price, price
                 end
-
-                # keep it within the limits, but don't cut off a price that storage sets
-                high = min(high, price > shortage_price ? cap : max(price, cap))
-                low = min(max(low, floor), high)
+                # these can be negative: floor is, with production tax credits or a cost of curtailment
                 L(y, z, d, t, :) .= low - widen(low)
                 U(y, z, d, t, :) .= high + widen(high)
             end
@@ -113,8 +111,7 @@ end
 Every IPP's generating units in zone `z` and year `y`, with the IPPs' current plans. Returns a vector with a
 named tuple for each unit:
 
-- `p`, `k`, `z`: its IPP, technology and zone
-- `output`: the name of the lower-level variable with its output
+- `output`: a function of `(lower, d, t)`, its output (MW) in the solved lower level
 - `can_run`: whether it has any capacity this year (existing units may all have been retired)
 - `cost`: a function of `(d, t)`, its variable cost (\$/MWh)
 - `available`: a function of `(d, t)`, the most it can generate (MW)
@@ -123,7 +120,8 @@ function zone_units(ipp, model_data, y, z)
     existing = [
         let capacity = planned_capacity_E(ipp, model_data, y, p, k, z)
             (;
-                p, k, z, output = :y_E, can_run = ipp.x_E_my(p, z, k) - ipp.x_R_cumu(p, k, z) > REMAINING_CAPACITY_TOL,
+                output = (lower, d, t) -> value(lower[:y_E][y, p, k, z, d, t]),
+                can_run = ipp.x_E_my(p, z, k) - ipp.x_R_cumu(p, k, z) > REMAINING_CAPACITY_TOL,
                 cost = (d, t) -> variable_cost_E(ipp, y, p, k, z, d, t),
                 available = (d, t) -> ipp.rho_E_my(p, k, z, d, t) * capacity,
             )
@@ -132,13 +130,25 @@ function zone_units(ipp, model_data, y, z)
     new = [
         let capacity = planned_capacity_C(ipp, model_data, y, p, k, z)
             (;
-                p, k, z, output = :y_C, can_run = true,
+                output = (lower, d, t) -> value(lower[:y_C][y, p, k, z, d, t]),
+                can_run = true,
                 cost = (d, t) -> variable_cost_C(ipp, y, p, k, z, d, t),
                 available = (d, t) -> ipp.rho_C_my(p, k, z, d, t) * capacity,
             )
         end for p in ipp.index_p for k in ipp.index_k_new
     ]
     return vcat(existing, new)
+end
+
+"""
+The supply curve of `units` (see `zone_units`) in hour `(d, t)` of the solved `lower` level: a vector, in no
+particular order, with each unit's `cost` (\$/MWh), output in use (`used`, MW) and `spare` output (MW).
+"""
+function supply_curve(lower, units, d, t)
+    return map(units) do u
+        used = u.output(lower, d, t)
+        (cost = u.cost(d, t), used = used, spare = u.available(d, t) - used)
+    end
 end
 
 """
@@ -183,8 +193,8 @@ function cheapest_spare(curve, if_none)
 end
 
 """
-How far `price` can move if supply changes by `change` MW, as `(low, high)` in \$/MWh. `curve` is a vector with
-each unit's `cost` (\$/MWh), output in use (`used`, MW) and `spare` output (MW).
+How far `price` can move along `curve` (see `supply_curve`) if supply changes by `change` MW, as `(low, high)`
+in \$/MWh.
 
 - `high`: retiring `change` MW calls on the cheapest spare units. The price can rise to the cost of the last one
   needed, or to `cap` if they run out.
@@ -237,9 +247,19 @@ function generator_window(term, ranges, ipp, p_star, model_data, delta_t)
 end
 
 """
-Bounds on the dual of a limit on storage, as a `DualWindow`. Storage earns the difference between prices in
-the same day, so its duals are sums and differences of the day's prices. Their bounds are set around their
-values in `lower`, from how far the day's prices can move.
+Bounds on the dual of a limit on storage, as a `DualWindow`, set around its value in `lower`.
+
+These follow from the lower level's dual-feasibility constraints (`Eq_dual_feasible_discharge_E`, ...). With
+`P` the price in an hour, `V` the value of stored energy and `rte` the round-trip efficiency, the duals cover
+what storage earns per MWh:
+- discharging: `P - V / rte`
+- charging: `V - P`
+
+`V` is set by the day's prices: what the energy cost to store, or what it will earn. So:
+- if each price moves by at most `change`, so does `V`, and a dual moves by at most `(1 + 1 / rte) * change`;
+- a dual is at most the day's price spread, divided by `rte` because `V` can be negative when prices are.
+
+A new plan can also change how storage runs, and so which prices set `V`. The first bound doesn't cover that.
 """
 function storage_window(term, lower, prices, ranges, ipp, p_star, model_data, delta_t)
     L = mccormick_param("$(term.name)_L", term, ipp, model_data)
@@ -248,18 +268,16 @@ function storage_window(term, lower, prices, ranges, ipp, p_star, model_data, de
     # duals that come from shortage prices say nothing about the dual without the shortage
     ignore_duals = used_fallback_slacks(lower)
     for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d
+        rte = lowest_round_trip_efficiency(ipp, y, model_data)
         # from $/MWh to the dual's units: limits on stored energy are per MWh, the others per MW
         scale = model_data.omega(d) * (is_energy_dual(term) ? 1 : delta_t)
-        change = scale * largest_price_change(prices, ranges, model_data, y, z, d)
-        spread = scale * largest_price_spread(ranges, model_data, y, z, d)
+        change = scale * (1 + 1 / rte) * largest_price_change(prices, ranges, model_data, y, z, d)
+        most = scale * largest_price_spread(ranges, model_data, y, z, d) / rte
         for s in getfield(ipp, term.index), t in model_data.index_t
             dual_value = duals(y, s, z, d, t)
             low = ignore_duals ? 0.0 : max(0.0, dual_value - change)
-            # A difference of two prices can grow by twice the change in one. But the dual can't be more than the
-            # day's price spread pays for; the 1.2 leaves room for storage losses.
-            high = max(low, min(dual_value + 2 * change, 1.2 * spread))
             L(y, s, z, d, t, :) .= low
-            U(y, s, z, d, t, :) .= high
+            U(y, s, z, d, t, :) .= max(low, min(dual_value + change, most))
         end
     end
     return DualWindow(L, U)

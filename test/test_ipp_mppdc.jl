@@ -42,7 +42,7 @@ end
     # sizes this wide are allowed, with a warning
     @test_logs (:warn, r"decide_bound_sizes has sizes above 1.0: 1.5\.") ipp_options(decide_bound_sizes = [1.5, 0.3])
     @test_logs (:warn, r"confirm_bound_size \(0.2\) is above 0.1") ipp_options(confirm_bound_size = 0.2)
-    @test_logs ipp_options()
+    @test_logs ipp_options()  # none with the defaults
     @test_throws r"max_iter \(1\) is less than the number of decide_bound_sizes \(2\)" ipp_options(max_iter = 1)
     @test_throws r"acceptable_duality_gap \(0.2\) is less than preferred_duality_gap \(0.3\)" ipp_options(
         preferred_duality_gap = 0.3,
@@ -315,12 +315,12 @@ end
 
     iis_path = joinpath(out_dir, "iis_ipp_ipp1_2025.txt")
     @test_logs (:warn, r"Computing the IIS") (:warn, r"1 × too_big") match_mode = :any begin
-        @test_throws Regex("it broke.*IIS written to \\Q$(iis_path)\\E") HEM.fail(problem, infeasible_model(), "it broke")
+        @test_throws Regex("no plan worked.*IIS written to \\Q$(iis_path)\\E") HEM.fail(problem, infeasible_model(), "no plan worked")
     end
     @test isfile(iis_path)
 
     # an error while computing the IIS is logged and doesn't replace the MPPDC error
     @test_logs (:warn, r"Could not compute the IIS") match_mode = :any begin
-        @test_throws r"it broke" HEM.fail(problem, Model(), "it broke")
+        @test_throws r"no plan worked" HEM.fail(problem, Model(), "no plan worked")
     end
 end
