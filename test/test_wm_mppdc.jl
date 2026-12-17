@@ -104,6 +104,19 @@ slack_modes(mode) = (;
     end
 end
 
+@testset "the supply curve keeps existing and new units of the same technology apart" begin
+    case = small_wm_case()
+    (; ipp, model_data) = case
+    start_year!(case, 2022)
+    lower = solve_lower(case)
+    y, z, d, t = Symbol(2022), :z1, :d1, :t24
+    curve = HEM.supply_curve(lower, HEM.zone_units(ipp, model_data, y, z), d, t)
+    existing, new = value(lower[:y_E][y, :ipp1, :gas, z, d, t]), value(lower[:y_C][y, :ipp1, :gas, z, d, t])
+    @test !isapprox(existing, new; atol = 1.0)
+    @test existing in [u.used for u in curve]
+    @test new in [u.used for u in curve]
+end
+
 @testset "the bounds leave room for the prices and duals of a nearby plan: $year" for year in 2021:2023
     case = small_wm_case()
     (; ipp, model_data) = case
