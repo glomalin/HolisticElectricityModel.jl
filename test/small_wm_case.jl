@@ -172,6 +172,10 @@ function small_wm_case(; mppdc...)
         # at the default 1e-8, it calls some tightly bounded upper levels infeasible that HiGHS solves
         "tol_infeas_abs" => 1e-12,
         "tol_infeas_rel" => 1e-12,
+        # at the default 1e-8, it stops just short of optimal on a few
+        "tol_feas" => 1e-7,
+        "tol_gap_abs" => 1e-7,
+        "tol_gap_rel" => 1e-7,
     )
     hem_opts = HEMOptions(WM(), DERAdoption(), NullUseCase(), DERAggregation())
     ipp_opts = IPPOptions(

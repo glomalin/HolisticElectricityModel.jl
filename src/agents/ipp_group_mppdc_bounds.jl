@@ -2,7 +2,8 @@
 # the other lower-level duals, and on p_star's capacity. The envelopes are built in ipp_group_mppdc_model.jl.
 #
 # mccormick_bounds sets the bounds on the duals, from a solved lower level:
-# 1. Take each hour's price from the lower level (lower_level_prices).
+# 1. Take each hour's price, and the storage duals, from the lower level (lower_level_duals), or from another
+#    optimal solution of its dual (lowest_profit_duals, in ipp_group_mppdc_solve.jl).
 # 2. Set how far each price can move, as a range (price_ranges).
 # 3. From those ranges, set the bounds on the duals of the limits on generation (generator_window) and
 #    storage (storage_window).
@@ -14,7 +15,8 @@
 
 """
 Bounds on the upper level's prices and duals for `p_star`, as a [`DualBounds`](@ref), around the solved
-lower level `lower`. `size` is a fraction that sets how wide they are. What it's a fraction of depends
+lower level `lower`. Its duals aren't always unique: `duals` are the ones to center the bounds on, by default
+those its solver returned. `size` is a fraction that sets how wide they are. What it's a fraction of depends
 on `rule`:
 
 - `"price"`: the price. Each hour's price can move by `size` times itself.
@@ -23,12 +25,14 @@ on `rule`:
 
 See `price_ranges` for the details of both, and for prices set by lost load or curtailment.
 """
-function mccormick_bounds(lower, ipp, p_star, model_data, delta_t; rule, size)
-    prices = lower_level_prices(lower, model_data, delta_t)
-    ranges = price_ranges(lower, prices, ipp, model_data; rule, size)
+function mccormick_bounds(
+    lower, ipp, p_star, model_data, delta_t;
+    rule, size, duals = lower_level_duals(lower, ipp, p_star, model_data, delta_t),
+)
+    ranges = price_ranges(lower, duals.prices, ipp, model_data; rule, size)
     windows = Dict(
         term.name => if is_storage_dual(term)
-            storage_window(term, lower, prices, ranges, ipp, p_star, model_data, delta_t)
+            storage_window(term, lower, duals, ranges, ipp, model_data, delta_t)
         else
             generator_window(term, ranges, ipp, p_star, model_data, delta_t)
         end for term in MCCORMICK_TERMS
@@ -247,7 +251,7 @@ function generator_window(term, ranges, ipp, p_star, model_data, delta_t)
 end
 
 """
-Bounds on the dual of a limit on storage, as a `DualWindow`, set around its value in `lower`.
+Bounds on the dual of a limit on storage, as a `DualWindow`, set around its value in `duals`.
 
 These follow from the lower level's dual-feasibility constraints (`Eq_dual_feasible_discharge_E`, ...). With
 `P` the price in an hour, `V` the value of stored energy and `rte` the round-trip efficiency, the duals cover
@@ -261,20 +265,19 @@ what storage earns per MWh:
 
 A new plan can also change how storage runs, and so which prices set `V`. The first bound doesn't cover that.
 """
-function storage_window(term, lower, prices, ranges, ipp, p_star, model_data, delta_t)
+function storage_window(term, lower, duals, ranges, ipp, model_data, delta_t)
     L = mccormick_param("$(term.name)_L", term, ipp, model_data)
     U = mccormick_param("$(term.name)_U", term, ipp, model_data)
-    duals = lower_level_duals(lower, term, ipp, p_star, model_data)
     # duals that come from shortage prices say nothing about the dual without the shortage
     ignore_duals = used_fallback_slacks(lower)
     for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d
         rte = lowest_round_trip_efficiency(ipp, y, model_data)
         # from $/MWh to the dual's units: limits on stored energy are per MWh, the others per MW
         scale = model_data.omega(d) * (is_energy_dual(term) ? 1 : delta_t)
-        change = scale * (1 + 1 / rte) * largest_price_change(prices, ranges, model_data, y, z, d)
+        change = scale * (1 + 1 / rte) * largest_price_change(duals.prices, ranges, model_data, y, z, d)
         most = scale * largest_price_spread(ranges, model_data, y, z, d) / rte
         for s in getfield(ipp, term.index), t in model_data.index_t
-            dual_value = duals(y, s, z, d, t)
+            dual_value = duals.storage[term.name](y, s, z, d, t)
             low = ignore_duals ? 0.0 : max(0.0, dual_value - change)
             L(y, s, z, d, t, :) .= low
             U(y, s, z, d, t, :) .= max(low, min(dual_value + change, most))
@@ -300,20 +303,40 @@ function largest_price_spread(ranges, model_data, y, z, d)
     return highest - min(0.0, lowest)
 end
 
-"The absolute values of `term`'s duals for `p_star` in the solved lower level, as a parameter indexed by (y, tech, z, d, t)."
-function lower_level_duals(lower, term::McCormickTerm, ipp, p_star, model_data)
-    duals = mccormick_param("$(term.name)_param", term, ipp, model_data)
-    fill!(duals, NaN)
-    first_t = first(model_data.index_t.elements)
-    for y in model_data.index_y, s in getfield(ipp, term.index), z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-        con = if !isnothing(term.lower_constraint_first_t) && t == first_t
-            term.lower_constraint_first_t
-        else
-            term.lower_constraint
+"""
+An optimal solution of the lower level's dual: `prices` (\$/MWh), a `Dict` from `(y, z, d, t)`, and p_star's
+`storage` duals, a parameter indexed by (y, tech, z, d, t) for each storage term in `MCCORMICK_TERMS`.
+"""
+struct LowerLevelDuals
+    prices::Dict
+    storage::Dict{Symbol, ParamArray}
+end
+
+"`LowerLevelDuals` from a function that gives the dual of `term` at `(y, s, z, d, t)`."
+function LowerLevelDuals(prices, dual_value::Function, ipp, model_data)
+    storage = Dict{Symbol, ParamArray}()
+    for term in filter(is_storage_dual, MCCORMICK_TERMS)
+        param = mccormick_param("$(term.name)_param", term, ipp, model_data)
+        for y in model_data.index_y, s in getfield(ipp, term.index), z in model_data.index_z,
+            d in model_data.index_d, t in model_data.index_t
+
+            # at least 0, but for rounding
+            param(y, s, z, d, t, :) .= abs(dual_value(term, y, s, z, d, t))
         end
-        duals(y, s, z, d, t, :) .= abs(dual.(lower[con][y, p_star, s, z, d, t]))
+        storage[term.name] = param
     end
-    return duals
+    return LowerLevelDuals(prices, storage)
+end
+
+"The duals the solver returned for the solved lower level, as `LowerLevelDuals`."
+function lower_level_duals(lower, ipp, p_star, model_data, delta_t)
+    first_t = first(model_data.index_t.elements)
+    function dual_value(term, y, s, z, d, t)
+        use_first = !isnothing(term.lower_constraint_first_t) && t == first_t
+        constraint = use_first ? term.lower_constraint_first_t : term.lower_constraint
+        return dual(lower[constraint][y, p_star, s, z, d, t])
+    end
+    return LowerLevelDuals(lower_level_prices(lower, model_data, delta_t), dual_value, ipp, model_data)
 end
 
 "An empty parameter for one McCormick term, indexed by (y, tech, z, d, t) for the current years."

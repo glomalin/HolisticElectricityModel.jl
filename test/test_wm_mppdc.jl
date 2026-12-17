@@ -206,9 +206,7 @@ mppdc_problem(case, year) = (;
     @test HEM.confirm_plan(problem, tries) === best
     @test sum(ipp.x_C_my(Symbol(2022), :ipp1, k, z) for k in ipp.index_k_new, z in model_data.index_z) ≈
           sum(value, best.upper[:x_C]) atol = 0.05
-    # (solving the lower level again could give other prices: at a step in the supply curve, a range is optimal)
-    prices = HEM.lower_level_prices(best.lower, model_data, SMALL_WM_DELTA_T)
-    for ((y, z, d, t), price) in prices
+    for ((y, z, d, t), price) in best.duals.prices
         @test ipp.LMP_my(y, z, d, t) ≈ price atol = 0.02 * max(abs(price), 10) + 1e-3
     end
 
@@ -216,6 +214,31 @@ mppdc_problem(case, year) = (;
     short = merge(best, (; meets_load = false, profit = Inf))
     @test HEM.confirm_plan(problem, [short, tries...]) === best
     @test_throws r"no plan meets load" HEM.confirm_plan(problem, [short])
+end
+
+@testset "a plan's profit is at the optimal prices that earn the IPP the least" begin
+    case = small_wm_case()
+    start_year!(case, 2022)
+    problem = mppdc_problem(case, 2022)
+    try_ = first(HEM.decide_plan(problem))
+    HEM.save_plan!(case.ipp, try_.upper, :ipp1, case.model_data)
+    profit(duals) = HEM.profit_at_lower_level(
+        try_.upper, try_.lower, duals.prices, case.ipp, :ipp1, case.model_data, SMALL_WM_DELTA_T, case.green_developer,
+    )
+    returned = HEM.lower_level_duals(try_.lower, case.ipp, :ipp1, case.model_data, SMALL_WM_DELTA_T)
+    @test profit(try_.duals) == try_.profit <= profit(returned) * (1 + 1e-4)
+
+    # both are optimal: the whole problem solves at this plan with tight bounds around either
+    for duals in (returned, try_.duals)
+        bounds = HEM.mccormick_bounds(
+            try_.lower, case.ipp, :ipp1, case.model_data, SMALL_WM_DELTA_T; rule = "price", size = 1e-3, duals,
+        )
+        @test HEM.is_solved(HEM.solve_upper(problem, bounds; plan = try_.upper))
+    end
+
+    # starting from other optimal prices gives the same profit
+    cheaper_first = HEM.lowest_profit_duals(problem, solve_lower(case))
+    @test profit(cheaper_first) ≈ try_.profit rtol = 1e-4
 end
 
 @testset "plans that can't be decided or confirmed stop the run" begin

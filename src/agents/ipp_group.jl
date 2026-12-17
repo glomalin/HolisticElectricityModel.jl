@@ -29,8 +29,8 @@ Each simulation year has two steps:
 
 1. Decide. The upper level picks the IPP's plan (its builds and retirements), with prices free to move
    within loose bounds around the lower level's, so the IPP can foresee some of its effect on them. It is
-   solved once per entry of `decide_bound_sizes`. The lower level then gives each plan's prices, its
-   profit at them, and the center of the next bounds.
+   solved once per entry of `decide_bound_sizes`. The lower level then gives the center of the next bounds,
+   and each plan's profit. Where many prices are optimal, that's the profit at those that earn the least.
 2. Confirm. The upper level is solved with the most profitable plan held fixed and tight bounds, of
    `confirm_bound_size`. This shows that the whole problem solves at that plan, and gives the results.
    The plan is fixed because it's the one the lower level has checked: within tight bounds the IPP

@@ -84,8 +84,12 @@ end
 """
 Check the plan in the solved `upper` level: make it the IPP's plan in `ipp`, and solve the lower level with it.
 Returns a try: its `number`, the `upper` and `lower` models, whether the plan `meets_load` (without the
-`lower_only` slacks), and the IPP's `profit`, `-Inf` if it doesn't meet load. The profit is from the energy market,
-at the lower level's prices, and the capacity market, less fixed costs (see `profit_at_lower_level`).
+`lower_only` slacks), and the IPP's `profit` and the lower-level `duals` it's at. The profit is from the energy and
+capacity markets, less fixed costs (see `profit_at_lower_level`).
+
+Many prices can be optimal for a plan, such as any price between two units' costs where demand is just met by the
+cheaper one. So that plans are compared alike, whichever prices the solver returns, `profit` and `duals` are at
+the optimal prices that earn the IPP the least. A plan that doesn't meet load has a profit of `-Inf` and no duals.
 """
 function check_plan(problem, upper, number, size)
     (; ipp, p_star, model_data, delta_t, agents) = problem
@@ -94,22 +98,27 @@ function check_plan(problem, upper, number, size)
     save_plan!(ipp, upper, p_star, model_data)
     lower = solve_lower(problem)
     meets_load = is_solved(lower) && !used_fallback_slacks(lower)
-    profit = meets_load ? profit_at_lower_level(upper, lower, ipp, p_star, model_data, delta_t, agents...) : -Inf
+    profit_at(duals) = profit_at_lower_level(upper, lower, duals.prices, ipp, p_star, model_data, delta_t, agents[3])
+    duals = meets_load ? lowest_profit_duals(problem, lower) : nothing
+    profit = meets_load ? profit_at(duals) : -Inf
     description = "Try $(number) (bound size $(size), $(round(solve_time(upper); digits = 1)) s): duality gap " *
                   "$(round(100 * gap; sigdigits = 3))%, $(describe_plan(upper)), "
     if meets_load
-        @info description * "profit $(round(objective_value(upper) / 1e6; sigdigits = 6)) M\$ with the upper " *
-              "level's prices and $(round(profit / 1e6; sigdigits = 6)) M\$ with the lower level's, which " *
-              "differ by up to $(round(price_difference(upper, lower, model_data, delta_t); sigdigits = 3)) \$/MWh."
+        millions(profit) = "$(round(profit / 1e6; sigdigits = 6)) M\$"
+        returned = lower_level_duals(lower, ipp, p_star, model_data, delta_t)
+        @info description * "profit $(millions(objective_value(upper))) with the upper level's prices, " *
+              "$(millions(profit)) with the lower level's optimal prices that earn the least, and " *
+              "$(millions(profit_at(returned))) with those its solver returned."
     else
         @info description * "but the lower level can't meet load with it."
     end
-    return (; number, upper, lower, meets_load, profit)
+    return (; number, upper, lower, meets_load, profit, duals)
 end
 
 """
 Solve the upper level with the plan of each of `tries` that meets load held fixed, most profitable first, with
-bounds of `confirm_bound_size`, until one solves with an acceptable duality gap. Saves its results in `ipp` and returns its try.
+bounds of `confirm_bound_size` around the duals its profit is at, until one solves with an acceptable duality gap.
+Saves its results in `ipp` and returns its try.
 """
 function confirm_plan(problem, tries)
     (; ipp, ipp_opts, p_star, model_data, delta_t, regulator, agents, year) = problem
@@ -120,7 +129,7 @@ function confirm_plan(problem, tries)
     for try_ in candidates, widen in (1, 2, 4)
         save_plan!(ipp, try_.upper, p_star, model_data)
         size = widen * settings.confirm_bound_size
-        bounds = mccormick_bounds(try_.lower, ipp, p_star, model_data, delta_t; rule = "price", size)
+        bounds = mccormick_bounds(try_.lower, ipp, p_star, model_data, delta_t; rule = "price", size, try_.duals)
         upper = solve_upper(problem, bounds; plan = try_.upper)
         label = "Confirming try $(try_.number)'s plan (bound size $(size), $(round(solve_time(upper); digits = 1)) s)"
         if !is_solved(upper)
@@ -133,10 +142,10 @@ function confirm_plan(problem, tries)
             continue
         end
         ipp_cap_save_results(upper, ipp, p_star, model_data, delta_t, agents..., regulator, try_.lower)
-        difference = round(price_difference(upper, try_.lower, model_data, delta_t); sigdigits = 3)
+        difference = round(price_difference(upper, try_.duals.prices, model_data, delta_t); sigdigits = 3)
         if gap <= settings.preferred_duality_gap
             @info "$(label): solved with duality gap $(gap) ≤ preferred $(settings.preferred_duality_gap), " *
-                  "prices within $(difference) \$/MWh of the lower level's."
+                  "prices within $(difference) \$/MWh of those the plan was checked at."
         else
             @warn "$(label): accepted with duality gap $(gap), above preferred $(settings.preferred_duality_gap) " *
                   "but within acceptable $(settings.acceptable_duality_gap)."
@@ -213,35 +222,78 @@ function describe_plan(upper)
     return "builds $(built) MW of generation and $(built_stor) MW of storage, retires $(retired) and $(retired_stor) MW"
 end
 
-"The largest difference (\$/MWh) between the prices in the solved `upper` and `lower` levels."
-function price_difference(upper, lower, model_data, delta_t)
+"The largest difference (\$/MWh) between the prices in the solved `upper` level and `prices`, a `Dict` from `(y, z, d, t)`."
+function price_difference(upper, prices, model_data, delta_t)
     return maximum(
         abs(value(upper[:miu][y, z, d, t]) / (model_data.omega(d) * delta_t) - price)
-        for ((y, z, d, t), price) in lower_level_prices(lower, model_data, delta_t)
+        for ((y, z, d, t), price) in prices
     )
 end
 
 """
-p_star's profit from the plan in the solved `upper` level: the upper level's objective, but with the energy prices
-and dispatch of `lower`, the lower level solved with that plan. So the upper level's bounds don't affect it. The
-capacity market is the same in both, since the plan alone decides its price (see `capacity_profit`).
+How far the lower-level dual's objective may be from optimal in `lowest_profit_duals`, as a fraction. Without some
+room, rounding could leave no solution.
 """
-function profit_at_lower_level(
-    upper, lower, ipp, p_star, model_data, delta_t, customers, der_aggregator, green_developer,
-)
-    prices = lower_level_prices(lower, model_data, delta_t)
+const OPTIMAL_DUAL_TOL = 1e-6
+
+"""
+Of the optimal duals of the solved `lower` level, those whose prices earn p_star the least, as `LowerLevelDuals`.
+
+This solves the lower level's dual again, with its objective held at the optimum, to minimize p_star's energy revenue.
+p_star's dispatch is the one in `lower`: at any optimal prices, every optimal dispatch earns the same profit.
+If it doesn't solve, returns the duals the solver returned for `lower`, with a warning.
+"""
+function lowest_profit_duals(problem, lower)
+    (; ipp, ipp_opts, p_star, model_data, delta_t, agents) = problem
+    model = ipp_cap_lower_dual(
+        ipp, ipp_opts, model_data, delta_t, lower.ext[:balance_slacks], agents...,
+        ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower"],
+    )
+    optimum = objective_value(lower)
+    @constraint(model, objective_function(model) >= optimum - OPTIMAL_DUAL_TOL * abs(optimum))
+    miu = model[:miu_lower]
+    @objective(
+        model, Min,
+        sum(
+            ipp.pvf_onm(y, p_star) * net_supply(lower, ipp, p_star, y, z, d, t) * miu[y, z, d, t]
+            for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+        )
+    )
+    optimize_mppdc_model!(model, "MPPDC lower level: optimal prices that earn the IPP the least", "optimize! MPPDC lowest-profit prices")
+    if !is_solved(model)
+        @warn "Could not find the optimal prices that earn IPP $(p_star) the least ($(termination_status(model))), " *
+              "so its plan is checked at the prices the lower level's solver returned."
+        return lower_level_duals(lower, ipp, p_star, model_data, delta_t)
+    end
+    prices = Dict(
+        (y, z, d, t) => value(miu[y, z, d, t]) / (model_data.omega(d) * delta_t)
+        for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
+    )
+    dual_value(term, y, s, z, d, t) = value(model[Symbol(term.name, "_lower")][y, p_star, s, z, d, t])
+    return LowerLevelDuals(prices, dual_value, ipp, model_data)
+end
+
+"p_star's generation plus its storage's discharge, less its charge (MW), in the solved `lower` level."
+net_supply(lower, ipp, p_star, y, z, d, t) =
+    sum(value(lower[:y_E][y, p_star, k, z, d, t]) for k in ipp.index_k_existing) +
+    sum(value(lower[:y_C][y, p_star, k, z, d, t]) for k in ipp.index_k_new) +
+    sum(value(lower[:discharge_E][y, p_star, s, z, d, t]) - value(lower[:charge_E][y, p_star, s, z, d, t]) for s in ipp.index_stor_existing) +
+    sum(value(lower[:discharge_C][y, p_star, s, z, d, t]) - value(lower[:charge_C][y, p_star, s, z, d, t]) for s in ipp.index_stor_new)
+
+"""
+p_star's profit from the plan in the solved `upper` level: the upper level's objective, but with the dispatch of
+`lower`, the lower level solved with that plan, and energy `prices` that are optimal for it. So the upper level's
+bounds don't affect it. The capacity market is the same in both, since the plan alone decides its price (see
+`capacity_profit`).
+"""
+function profit_at_lower_level(upper, lower, prices, ipp, p_star, model_data, delta_t, green_developer)
     profit = value(capacity_profit(upper, ipp, p_star, model_data, green_developer))
     for y in model_data.index_y, z in model_data.index_z, d in model_data.index_d, t in model_data.index_t
-        price = prices[y, z, d, t]
-        margin(output, cost, k) = (price - cost(ipp, y, p_star, k, z, d, t)) * value(lower[output][y, p_star, k, z, d, t])
-        net_discharge(discharge, charge, s) =
-            value(lower[discharge][y, p_star, s, z, d, t]) - value(lower[charge][y, p_star, s, z, d, t])
-        profit += ipp.pvf_onm(y, p_star) * model_data.omega(d) * delta_t * (
-            sum(margin(:y_E, variable_cost_E, k) for k in ipp.index_k_existing) +
-            sum(margin(:y_C, variable_cost_C, k) for k in ipp.index_k_new) +
-            price * sum(net_discharge(:discharge_E, :charge_E, s) for s in ipp.index_stor_existing) +
-            price * sum(net_discharge(:discharge_C, :charge_C, s) for s in ipp.index_stor_new)
-        )
+        variable_cost =
+            sum(variable_cost_E(ipp, y, p_star, k, z, d, t) * value(lower[:y_E][y, p_star, k, z, d, t]) for k in ipp.index_k_existing) +
+            sum(variable_cost_C(ipp, y, p_star, k, z, d, t) * value(lower[:y_C][y, p_star, k, z, d, t]) for k in ipp.index_k_new)
+        profit += ipp.pvf_onm(y, p_star) * model_data.omega(d) * delta_t *
+                  (prices[y, z, d, t] * net_supply(lower, ipp, p_star, y, z, d, t) - variable_cost)
     end
     return profit
 end

@@ -622,10 +622,10 @@ end
 # ---- Lower-level dual ----
 
 """
-The dual of the lower-level problem, written out by hand. It is not part of the MPPDC iteration:
-it is solved only with `mppdc.check_lower_dual`, to check that its objective equals the lower
-level's (see `check_lower_level_dual`), so it takes the same `slacks` as that lower level. That
-checks the same dual algebra as the upper level's dual-feasibility constraints.
+The dual of the lower-level problem, written out by hand. `lowest_profit_duals` uses it to choose among
+the lower level's optimal prices. With `mppdc.check_lower_dual`, it's also solved to check that its
+objective equals the lower level's (see `check_lower_level_dual`), which checks the same dual algebra as
+the upper level's dual-feasibility constraints. It takes the same `slacks` as that lower level.
 """
 function ipp_cap_lower_dual(
     ipp, ipp_opts, model_data, delta_t, slacks,

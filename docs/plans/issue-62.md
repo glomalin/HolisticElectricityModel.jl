@@ -185,7 +185,19 @@ These are from a prototype; more deciding solves didn't help. The bounds in the 
 | 0.08: lowest to highest profit | 249–305 | 156–218 | 168–218 | 163–210 | 157–202 | 153–195 |
 | 0.02: lowest to highest profit | 189–310 | 160–222 | 161–220 | 165–212 | 160–205 | 155–197 |
 
-The same 2023 plan was scored at \$161M in one run and \$171M in another. Compared at the same end of the range, 0.02 is better in 2022 and 2024–2026. In 2021 and 2023 it is better at the highest prices and worse at the lowest. To decide: whether to rank plans by a profit that doesn't depend on the solver, such as the lowest over all optimal prices (one more LP the size of the lower level per plan). The comparison under "Why these defaults" has the same weakness.
+The same 2023 plan was scored at \$161M in one run and \$171M in another. Compared at the same end of the range, 0.02 is better in 2022 and 2024–2026. In 2021 and 2023 it is better at the highest prices and worse at the lowest.
+
+So a plan's profit is now taken at the optimal prices that earn the IPP the least, and the confirming solve is centered on those prices. That takes one more LP per plan, about the size of the lower level.
+
+> **Revisit: which optimal prices should count?** Decided for now on 2026-12-16 (#85), to be thought about again once the BA runs are in.
+>
+> - *Lowest profit (now).* Repeatable, and cautious: the IPP doesn't count on prices that favor it. But reported prices are then at the low end too, which lowers the IPP's revenue and may affect retail rates and other agents.
+> - *Highest profit.* Closer to the upper level, which picks the best prices its bounds allow. But where capacity only just meets load, nothing but a price cap limits it, so plans would be ranked partly by that cap.
+> - *The middle of the range,* or a rule from how real markets set prices at such steps.
+>
+> Not settled by this: the deciding solves still center their bounds on the prices the solver returned, so the plans themselves can still depend on the solver. To judge how much it matters, each try logs its profit at the lowest-profit prices and at the returned ones. On the small case it changed the plan chosen in 2022, with load growth of 2% and of 8%.
+
+The comparison under "Why these defaults" has the same weakness.
 
 **What to check at the BA level**, in the retail scenario through 2030: that every year solves, the profit each try promises against what it earns at least-cost prices, and run time (an upper-level solve takes 10–20 minutes). Also compare the plans with VIU's. Profit-seeking should change them, but they should be reasonable; a warning marks a year that replaces more than `turnover_warning` (10%) of the IPP's capacity, where what's replaced is the smaller of what's retired and built. In comparing, note that:
 
