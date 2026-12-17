@@ -311,9 +311,6 @@ mutable struct IPPGroup <: AbstractIPPGroup
 
     "The lower-level duals of the last successful lower-level solve, by McCormick term name (see `MCCORMICK_TERMS`). They are nonnegative, since every term's lower-level constraint is `≥` in a minimization; `lower_level_duals` takes absolute values, which only flips the sign of solver noise."
     last_lower_duals::Dict{Symbol, ParamArray}
-
-    # duality gap
-    lower_level_duality_gap::ParamArray
 end
 
 
@@ -739,7 +736,6 @@ function IPPGroup(input_dir::String, model_data::HEMData, id = DEFAULT_ID)
         ),
         Dict(),
         Dict{Symbol, ParamArray}(),
-        initialize_param("lower_level_duality_gap", model_data.index_y, value = 100.0),
     )
 end
 
