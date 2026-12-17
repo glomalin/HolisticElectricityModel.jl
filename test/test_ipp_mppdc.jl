@@ -307,6 +307,15 @@ end
     @test HEM.costliest_used(curve[4:5], -1.0) == HEM.cheapest_spare(curve[4:5], -1.0) == -1.0
 end
 
+@testset "judge_gap: a gap is judged by its fraction, unless it's small in \$/MWh" begin
+    settings = MPPDCSettings(preferred_duality_gap = 0.05, acceptable_duality_gap = 0.2, absolute_duality_gap = 0.25)
+    judge(relative, per_mwh) = HEM.judge_gap((; relative, per_mwh), settings)
+    @test judge.([0.05, 0.2, 0.21], 1.0) == [:preferred, :acceptable, :too_large]
+    # when the lower level's cost is near or at zero
+    @test judge.([0.21, 15.0, Inf, NaN], 0.25) == fill(:preferred, 4)
+    @test judge(15.0, 0.26) == :too_large
+end
+
 @testset "supply_curve_range" begin
     # 100 MW in use out of 180; the limits on any price are -5 and 90
     curve = [

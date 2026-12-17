@@ -100,7 +100,7 @@ slack_modes(mode) = (;
         upper = solve_upper_at_current_plan(case, bounds)
         @test termination_status(upper) == OPTIMAL
         gap = HEM.ipp_calc_duality_gap(upper, case.ipp, :ipp1, case.model_data, SMALL_WM_DELTA_T, other_agents(case)...)
-        @test gap ≈ 0 atol = 1e-6
+        @test gap.relative ≈ 0 atol = 1e-6
     end
 end
 
@@ -371,7 +371,7 @@ end
     end
 
     # no gap is acceptable, so each plan is tried with wider bounds, and then the next plan is
-    case = small_wm_case(; preferred_duality_gap = 1e-12, acceptable_duality_gap = 1e-12)
+    case = small_wm_case(; preferred_duality_gap = 1e-12, acceptable_duality_gap = 1e-12, absolute_duality_gap = 0.0)
     start_year!(case, 2022)
     problem = mppdc_problem(case, 2022)
     tries = HEM.decide_plan(problem)

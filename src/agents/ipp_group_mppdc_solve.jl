@@ -102,7 +102,7 @@ function check_plan(problem, upper, number, size)
     duals = meets_load ? lowest_profit_duals(problem, lower) : nothing
     profit = meets_load ? profit_at(duals) : -Inf
     description = "Try $(number) (bound size $(size), $(round(solve_time(upper); digits = 1)) s): duality gap " *
-                  "$(round(100 * gap; sigdigits = 3))%, $(describe_plan(upper)), "
+                  "$(describe_gap(gap)), $(describe_plan(upper)), "
     if meets_load
         millions(profit) = "$(round(profit / 1e6; sigdigits = 6)) M\$"
         returned = lower_level_duals(lower, ipp, p_star, model_data, delta_t)
@@ -137,18 +137,20 @@ function confirm_plan(problem, tries)
             continue
         end
         gap = ipp_calc_duality_gap(upper, ipp, p_star, model_data, delta_t, agents...)
-        if gap > settings.acceptable_duality_gap
-            @warn "$(label): duality gap $(gap) is above acceptable $(settings.acceptable_duality_gap)."
+        verdict = judge_gap(gap, settings)
+        limits = "preferred $(100 * settings.preferred_duality_gap)%, acceptable $(100 * settings.acceptable_duality_gap)%, " *
+                 "or $(settings.absolute_duality_gap) \$/MWh"
+        if verdict == :too_large
+            @warn "$(label): duality gap $(describe_gap(gap)) is too large ($(limits))."
             continue
         end
         ipp_cap_save_results(upper, ipp, p_star, model_data, delta_t, agents..., regulator, try_.lower)
         difference = round(price_difference(upper, try_.duals.prices, model_data, delta_t); sigdigits = 3)
-        if gap <= settings.preferred_duality_gap
-            @info "$(label): solved with duality gap $(gap) ≤ preferred $(settings.preferred_duality_gap), " *
+        if verdict == :preferred
+            @info "$(label): solved with duality gap $(describe_gap(gap)), within its limits ($(limits)), " *
                   "prices within $(difference) \$/MWh of those the plan was checked at."
         else
-            @warn "$(label): accepted with duality gap $(gap), above preferred $(settings.preferred_duality_gap) " *
-                  "but within acceptable $(settings.acceptable_duality_gap)."
+            @warn "$(label): accepted with duality gap $(describe_gap(gap)), larger than preferred ($(limits))."
         end
         return try_
     end
@@ -586,41 +588,66 @@ function check_lower_level_dual(
     return
 end
 
+"""
+The duality gap of the lower level in the solved upper level: its primal objective less its dual objective, with the
+exact products of duals and capacity in place of the McCormick variables. No dispatch can cost less than the dual
+objective, so the gap is the most that the upper level's dispatch can cost above the least-cost one.
+
+Returns it in three units, each from the window's worst year: `dollars`, `relative` (a fraction of the primal
+objective) and `per_mwh` (\$ per MWh of customers' load). The primal objective is net of tax credits, so it can be
+near zero, and `relative` is then large whatever the gap. See `judge_gap`.
+"""
 function ipp_calc_duality_gap(
     WMDER_IPP, ipp, p_star, model_data, delta_t,
     customers, der_aggregator, green_developer
 )
-
-    # report lower level duality gap
-    lower_level_primal_obj = DataFrame()
-    lower_level_dual_obj = DataFrame()
-    lower_level_duality_gap = DataFrame()
-    for y in model_data.index_y
-        lower_level_primal_obj[!, y] = Vector{Float64}(undef, 1)
-        lower_level_dual_obj[!, y] = Vector{Float64}(undef, 1)
-        lower_level_duality_gap[!, y] = Vector{Float64}(undef, 1)
-    end
     (; y_E, y_C) = registered(WMDER_IPP)
     products = exact_products(WMDER_IPP, p_star)
     slacks = WMDER_IPP.ext[:balance_slacks]
     # Only one IPP is supported (#77); see git history for the earlier multi-IPP draft.
-    for y in model_data.index_y
-        lower_level_primal_obj[1, y] = value(lower_primal_objective(WMDER_IPP, ipp, model_data, delta_t, y_E, y_C, slacks, y))
-        lower_level_dual_obj[1, y] = value(
+    gaps = map(model_data.index_y.elements) do y
+        primal = value(lower_primal_objective(WMDER_IPP, ipp, model_data, delta_t, y_E, y_C, slacks, y))
+        dual = value(
             lower_dual_objective(
                 WMDER_IPP, ipp, p_star, model_data, customers, der_aggregator, green_developer,
                 products, slacks, y,
             ),
         )
+        dollars = primal - dual
+        gap = (; dollars, relative = dollars / abs(primal), per_mwh = dollars / customer_load(customers, model_data, delta_t, y))
+        @info "Lower level in $(y): primal objective $(primal), dual objective $(dual), duality gap $(describe_gap(gap))"
+        return gap
     end
-    lower_level_duality_gap = (lower_level_primal_obj .- lower_level_dual_obj) ./ abs.(lower_level_primal_obj)
-    @info "lower level primal obj is $(lower_level_primal_obj)"
-    @info "lower level dual obj is $(lower_level_dual_obj)"
-    @info "lower level duality gap is $(lower_level_duality_gap)"
 
     ipp.current_year = first(model_data.index_y)
 
-    return maximum.(vec(Matrix(lower_level_duality_gap)))[1]
+    return (;
+        dollars = maximum(g.dollars for g in gaps),
+        relative = maximum(g.relative for g in gaps),
+        per_mwh = maximum(g.per_mwh for g in gaps),
+    )
+end
+
+"Customers' load (MWh) in year `y`, before their DG."
+customer_load(customers, model_data, delta_t, y) = sum(
+    model_data.omega(d) * delta_t * customers.gamma(z, h) * customers.d_my(y, h, z, d, t)
+    for (z, h) in model_data.index_z_h_map, d in model_data.index_d, t in model_data.index_t
+)
+
+"A duality gap (see `ipp_calc_duality_gap`) in words."
+function describe_gap(gap)
+    digits(x) = round(x; sigdigits = 3)
+    return "$(digits(100 * gap.relative))% ($(digits(gap.dollars / 1e6)) M\$, $(digits(gap.per_mwh)) \$/MWh of load)"
+end
+
+"""
+Whether a duality `gap` (see `ipp_calc_duality_gap`) is `:preferred`, `:acceptable` or `:too_large`. One that's small in
+\$/MWh of load (`absolute_duality_gap`) is `:preferred`, whatever it is as a fraction.
+"""
+function judge_gap(gap, settings)
+    small = gap.per_mwh <= settings.absolute_duality_gap
+    (small || gap.relative <= settings.preferred_duality_gap) && return :preferred
+    return gap.relative <= settings.acceptable_duality_gap ? :acceptable : :too_large
 end
 
 "Make the plan (retirements and builds) in the solved `upper` level p_star's plan in `ipp`."

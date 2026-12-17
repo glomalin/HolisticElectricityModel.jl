@@ -45,10 +45,12 @@ Each simulation year has two steps:
     confirm_bound_size::Float64 = 0.02
     "Most upper-level solves to decide a plan. Beyond one per entry of `decide_bound_sizes`, and only while no plan meets load, they repeat a solve that failed with bounds twice as wide, or repeat the last size."
     max_iter::Int = 6
-    "The duality gap of the confirmed plan above which the year's result gets a warning."
+    "The duality gap of the confirmed plan, as a fraction of the lower level's cost, above which the year's result gets a warning."
     preferred_duality_gap::Float64 = 0.05
-    "The duality gap above which a plan isn't confirmed. If no plan is, the run stops with an error. Must be at least `preferred_duality_gap`."
+    "The duality gap, as a fraction of the lower level's cost, above which a plan isn't confirmed. If no plan is, the run stops with an error. Must be at least `preferred_duality_gap`."
     acceptable_duality_gap::Float64 = 0.2
+    "The duality gap (\$ per MWh of customers' load) that's small enough to confirm a plan, whatever it is as a fraction. The lower level's cost is net of tax credits, so it can be near zero, and then even a tiny gap is a large fraction of it. With 0, only the fractions count."
+    absolute_duality_gap::Float64 = 0.25
     "Warn if the IPP replaces more than this fraction of its capacity per year. What it replaces is the smaller of what it retires and what it builds, so building for load growth doesn't count. If the run skips years, the fraction is multiplied by the years since the last one. It's only a warning: it doesn't limit the plan."
     turnover_warning::Float64 = 0.1
     "Upper bound (MW) on the cumulative new capacity, per technology and zone, that the IPP being optimized can build over the look-ahead window."
@@ -88,6 +90,7 @@ config_checks(::Type{MPPDCSettings}) = (
     max_iter = InRange(1, nothing),
     preferred_duality_gap = InRange(0, nothing; open_min = true),
     acceptable_duality_gap = InRange(0, nothing; open_min = true),
+    absolute_duality_gap = InRange(0, nothing),
     turnover_warning = InRange(0, nothing; open_min = true),
     max_build = InRange(0, nothing; open_min = true),
     lower_retry_feasibility_tol = InRange(1e-9, 1e-2), # the range Gurobi accepts
