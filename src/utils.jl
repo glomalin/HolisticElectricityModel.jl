@@ -336,10 +336,9 @@ function set_log_level(level::Base.CoreLogging.LogLevel)
 end
 
 """
-Creates console and file loggers and sets the global_logger.
-
-**Note:** Log messages may not be written to the file until flush() or close() is called on
-the returned logger.
+Creates console and file loggers and sets the global_logger. Each message is flushed as soon
+as it is logged, so the log file stays current during long runs. Call `close` on the
+returned logger when done.
 
 # Arguments
 - `console_level = Logging.Error`: level for console messages
@@ -359,18 +358,42 @@ function configure_logging(;
     file_level = Logging.Info,
     filename::Union{Nothing,AbstractString} = "hem.log",
 )
-    return IS.configure_logging(
-        console = true,
-        console_stream = stderr,
-        console_level = console_level,
-        file = filename !== nothing,
-        filename = filename,
-        file_level = file_level,
-        file_mode = "w+",
-        tracker = nothing,
-        set_global = true,
+    logger = FlushingLogger(
+        IS.configure_logging(
+            console = true,
+            console_stream = stderr,
+            console_level = console_level,
+            file = filename !== nothing,
+            filename = filename,
+            file_level = file_level,
+            file_mode = "w+",
+            tracker = nothing,
+            set_global = false,
+        ),
     )
+    global_logger(logger)
+    return logger
 end
+
+"""
+Passes each message to `logger` and then flushes it. Without this, file output sits in the
+stream's buffer and the log file can lag the run by many minutes.
+"""
+struct FlushingLogger{T <: AbstractLogger} <: AbstractLogger
+    logger::T
+end
+
+function Logging.handle_message(l::FlushingLogger, args...; kwargs...)
+    Logging.handle_message(l.logger, args...; kwargs...)
+    flush(l.logger)
+    return
+end
+
+Logging.shouldlog(l::FlushingLogger, args...) = Logging.shouldlog(l.logger, args...)
+Logging.min_enabled_level(l::FlushingLogger) = Logging.min_enabled_level(l.logger)
+Logging.catch_exceptions(l::FlushingLogger) = Logging.catch_exceptions(l.logger)
+Base.flush(l::FlushingLogger) = flush(l.logger)
+Base.close(l::FlushingLogger) = close(l.logger)
 
 function read_dataframe(filename::AbstractString)
     ext = lowercase(splitext(filename)[2])

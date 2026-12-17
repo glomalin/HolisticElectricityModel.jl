@@ -111,8 +111,7 @@ solver are:
 - Create a new `HEMSolver` in [src/solvers.jl](https://github.com/nrel-hem/HolisticElectricityModel.jl/blob/main/src/solvers.jl)
 - Add entries for `import_solver_package`, `get_optimizer_for_solver`, and `addsolvers_ipp!` in 
   [src/solvers.jl](https://github.com/nrel-hem/HolisticElectricityModel.jl/blob/main/src/solvers.jl)
-- Edit [script/config_data.jl](https://github.com/nrel-hem/HolisticElectricityModel.jl/blob/main/script/config_data.jl) 
-  (and [script/hem.jl](https://github.com/nrel-hem/HolisticElectricityModel.jl/blob/main/script/hem.jl)) as needed
+- Add the solver's name to `SOLVER_NAMES` in [src/config.jl](https://github.com/nrel-hem/HolisticElectricityModel.jl/blob/main/src/config.jl)
 
 A nonlinear programming solver is also required, but we've generally found the 
 open source solver Ipopt to be sufficient for our purposes. Thus, Ipopt is 

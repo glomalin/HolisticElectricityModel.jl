@@ -13,7 +13,7 @@
 
 ### Running on NLR HPC
 
-- Set up the model configurations using the hem_config.yaml file in HolisticElectricityModel.jl/script/configs/. Make sure that the solver is 'Gurobi'.
+- Set up the model configurations using the hem_config.yaml file in HolisticElectricityModel.jl/script/configs/. Make sure that the solver is 'Gurobi'. See the [Configuration Reference](configuration.md) for every setting, its default and its allowed values.
 
 - Load the Gurobi module
 

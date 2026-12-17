@@ -12,6 +12,15 @@ end
 
 get_new_jump_model(hem_solver::AnySolver) = make_jump_model(hem_solver.attributes)
 
+"""
+The model's named variables, expressions and constraints as a NamedTuple, so a function can
+unpack the ones it uses by name: `(; x_R, eta) = registered(WMDER_IPP)`. JuMP registers every
+named `@variable`, `@expression` and `@constraint` in the model's object dictionary (the
+`model[:x_R]` lookup); this turns that dictionary into a NamedTuple, and `(; a, b) = nt` is
+Julia's destructuring by field name.
+"""
+registered(model) = (; object_dictionary(model)...)
+
 function import_ipopt()
     try
         @eval Main begin
@@ -27,15 +36,6 @@ function _initialize_optimizer_ipopt()
         import Ipopt
         return Ipopt.Optimizer()
     end
-end
-
-function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Ipopt})
-    ipp_solvers["Lagrange_Sub_Investment_Retirement_Cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        "print_level" => 0,
-        # "tol" => 1e-6,
-        # "max_iter" => 500,
-    )
 end
 
 
@@ -56,19 +56,7 @@ function _initialize_optimizer_xpress()
     end
 end
 
-function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Xpress})
-    ipp_solvers["Lagrange_Sub_Dispatch_Cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        # "OUTPUTLOG" => 0,
-    )
-    ipp_solvers["Lagrange_Feasible_Cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name)
-    )
-    ipp_solvers["solve_agent_problem_ipp_cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        # "Presolve" => 1,
-        # "OUTPUTLOG" => 0,
-    )
+function addsolvers_ipp!(ipp_solvers::Dict, solver_name::Val{:Xpress}, mppdc)
     ipp_solvers["solve_agent_problem_ipp_mppdc"] = JuMP.optimizer_with_attributes(
         () -> get_optimizer_for_solver(solver_name),
         # "Aggregate" => 0,
@@ -91,6 +79,7 @@ function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Xpress})
         # "Presolve" => 1,
         # "BarHomogeneous" => 1,
         # "OUTPUTLOG" => 0,
+        "FEASTOL" => mppdc.lower_retry_feasibility_tol,
     )
 end
 
@@ -152,21 +141,7 @@ function _initialize_optimizer_gurobi()
     return optimizer
 end
 
-function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Gurobi})
-    ipp_solvers["Lagrange_Sub_Dispatch_Cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        # "OUTPUTLOG" => 0,
-    )
-    ipp_solvers["Lagrange_Feasible_Cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        "Presolve" => 0,
-        # "OUTPUTLOG" => 0,
-    )
-    ipp_solvers["solve_agent_problem_ipp_cap"] = JuMP.optimizer_with_attributes(
-        () -> get_optimizer_for_solver(solver_name),
-        "Presolve" => 1,
-        # "OUTPUTLOG" => 0,
-    )
+function addsolvers_ipp!(ipp_solvers::Dict, solver_name::Val{:Gurobi}, mppdc)
     ipp_solvers["solve_agent_problem_ipp_mppdc"] = JuMP.optimizer_with_attributes(
         () -> get_optimizer_for_solver(solver_name),
         "Aggregate" => 0,
@@ -188,6 +163,7 @@ function addsolvers_ipp!(ipp_solvers::Dict,solver_name::Val{:Gurobi})
         () -> get_optimizer_for_solver(solver_name),
         "Presolve" => 1,
         "BarHomogeneous" => 1,
+        "FeasibilityTol" => mppdc.lower_retry_feasibility_tol,
         # "OUTPUTLOG" => 0,
     )
 end
@@ -205,4 +181,9 @@ get_optimizer_for_solver(solver_name::Val{:Ipopt}) = _initialize_optimizer_ipopt
 get_optimizer_for_solver(solver_name::Val{:Xpress}) = _initialize_optimizer_xpress()
 get_optimizer_for_solver(solver_name::Val{:Gurobi}) = _initialize_optimizer_gurobi()
 
-addsolvers_ipp!(ipp_solvers::Dict, solver_name::Symbol) = addsolvers_ipp!(ipp_solvers, Val{solver_name}())
+"""
+Add the solvers the IPP's MPPDC needs to `ipp_solvers`, using `solver_name` (`:Gurobi` or `:Xpress`).
+`mppdc` (`MPPDCSettings`) gives the tolerance of the lower level's second solve, which each solver names differently.
+"""
+addsolvers_ipp!(ipp_solvers::Dict, solver_name::Symbol, mppdc) =
+    addsolvers_ipp!(ipp_solvers, Val{solver_name}(), mppdc)

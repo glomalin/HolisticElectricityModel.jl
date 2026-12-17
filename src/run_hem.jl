@@ -114,6 +114,18 @@ end_year_output_dir(output_dir::AbstractString, end_year::Integer) =
     rstrip(output_dir, ['/', '\\']) * "_thru$(end_year)"
 
 """
+Base year of the simulation that HEM assumes for the input data. It will come from the input
+data itself once the data records it (issue #50).
+"""
+const DEFAULT_YEAR_START = 2020
+
+"""
+Hours per representative hour that HEM assumes for the input data. It will come from the input
+data itself once the data records it (issue #50).
+"""
+const DEFAULT_DELTA_T = 4
+
+"""
 Solve the problem with the given inputs.
 
 # Arguments
@@ -160,8 +172,8 @@ function run_hem(
     force=false,
     jump_model::Any,
     output_dir::Union{<:AbstractString, Nothing} = nothing,
-    delta_t::Int = 4,
-    year_start::Int = 2020,
+    delta_t::Int = DEFAULT_DELTA_T,
+    year_start::Int = DEFAULT_YEAR_START,
     end_year::Union{Int, Nothing} = nothing,
     before_solve::Function = output_dir -> nothing,
 )
