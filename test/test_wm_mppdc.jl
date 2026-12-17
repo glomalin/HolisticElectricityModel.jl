@@ -117,6 +117,126 @@ end
     @test new in [u.used for u in curve]
 end
 
+@testset "the supply curve of one hour, worked out by hand" begin
+    case = small_wm_case()
+    (; ipp, model_data) = case
+    start_year!(case, 2021)
+    lower = solve_lower(case)
+    units(z) = HEM.zone_units(ipp, model_data, Symbol(2021), z)
+    in_use(z) = sort([(u.cost, round(u.used; digits = 3), round(u.spare; digits = 3)) for u in HEM.supply_curve(lower, units(z), :d1, :t08) if u.used + u.spare > 1e-3])
+    # At t08 there's no sun. z1 needs 80 MW plus 5 of exports, and sends z2 all its line can take, 40 MW.
+    # Its nuclear ($10) runs at its full 30 MW, and its gas ($30) makes the other 95 of 150 MW.
+    @test in_use(:z1) == [(10.0, 30.0, 0.0), (30.0, 95.0, 55.0)]
+    # z2 needs 50 MW less 3 of imports, and its gas ($35) makes the 7 MW that the line can't bring
+    @test in_use(:z2) == [(35.0, 7.0, 53.0)]
+
+    # any price is between the costs of PV and z2's gas, unless an `always` slack goes further
+    function limits(; settings...)
+        with_settings = small_wm_case(; settings...)
+        start_year!(with_settings, 2021)
+        return HEM.price_limits(solve_lower(with_settings), Dict(z => units(z) for z in model_data.index_z), model_data)
+    end
+    @test limits(curtail_green_tech = "never") == (0.0, 35.0)
+    @test limits() == (-20.0, 35.0)  # curtailing green tech costs $20/MWh
+    @test limits(curtail_green_tech = "never", lost_load = "always") == (0.0, 10_000.0)
+
+    # a technology that's all retired can't set a price
+    running = count(u -> u.can_run, units(:z2))
+    ipp.x_R_cumu(:ipp1, :gas, :z2, :) .= 60.0
+    @test count(u -> u.can_run, units(:z2)) == running - 1
+end
+
+@testset "storage duals are what storage would earn: $year" for year in 2021:2023
+    # The expressions that storage_window's bounds start from, on a solved lower level (see its docstring)
+    case = small_wm_case()
+    (; ipp, model_data) = case
+    start_year!(case, year)
+    lower = solve_lower(case)
+    (; prices, storage) = HEM.lower_level_duals(lower, ipp, :ipp1, model_data, SMALL_WM_DELTA_T)
+    y, times = Symbol(year), model_data.index_t.elements
+    for (E, rte) in (("E", ipp.rte_stor_E_my), ("C", ipp.rte_stor_C_my)), z in model_data.index_z, d in model_data.index_d
+        eff, days = rte(y, :ipp1, z, :battery), model_data.omega(d)
+        # the first hour's constraints have their own names
+        constraint(name, t) = lower[Symbol("Eq_primal_feasible_", name, "_", E, t == times[1] ? "_0" : "", "_lower")][y, :ipp1, :battery, z, d, t]
+        # in $/MWh: limits on stored energy are per MWh, the others per MW
+        of_power(name, t) = storage[Symbol(name)](y, :battery, z, d, t) / (days * SMALL_WM_DELTA_T)
+        of_energy(name, t) = storage[Symbol(name)](y, :battery, z, d, t) / days
+        pi_discharge(t) = dual(constraint("discharge_energy_upper_bound", t)) / days
+        V(t) = -dual(constraint("energy", t)) / days
+
+        for (i, t) in enumerate(times)
+            P = prices[y, z, d, t]
+            discharging = of_power("theta_$(E)_discharge", t) + pi_discharge(t) + of_power("kappa_$E", t) / eff
+            charging = of_power("theta_$(E)_charge", t) + of_energy("pi_$(E)_charge", t) + of_power("kappa_$E", t)
+            @test discharging >= P - V(t) / eff - 1e-6
+            @test charging >= V(t) - P - 1e-6
+            # equal where storage runs: then the duals are exactly what it earns
+            value(lower[Symbol("discharge_", E)][y, :ipp1, :battery, z, d, t]) > 1e-6 && @test discharging ≈ P - V(t) / eff atol = 1e-6
+            value(lower[Symbol("charge_", E)][y, :ipp1, :battery, z, d, t]) > 1e-6 && @test charging ≈ V(t) - P atol = 1e-6
+            rise = i == length(times) ? -V(t) : V(times[i + 1]) - V(t) + pi_discharge(times[i + 1]) - of_energy("pi_$(E)_charge", times[i + 1])
+            @test of_energy("theta_$(E)_energy", t) >= rise - 1e-6
+        end
+    end
+end
+
+@testset "the bounds hold optimal duals at any prices in their ranges: $rule" for rule in HEM.BOUND_RULES
+    case = small_wm_case()
+    (; ipp, model_data) = case
+    start_year!(case, 2022)
+    ipp.x_C_cumu(:ipp1, :gas, :z1, :) .= 20.0  # enough capacity for the year
+    lower = solve_lower(case)
+    bounds = HEM.mccormick_bounds(lower, ipp, :ipp1, model_data, SMALL_WM_DELTA_T; rule, size = 0.3)
+    # With its prices fixed, the lower level's dual finds the best other duals at those prices
+    lower_dual = HEM.ipp_cap_lower_dual(
+        ipp, case.ipp_opts, model_data, SMALL_WM_DELTA_T, lower.ext[:balance_slacks], other_agents(case)...,
+        case.ipp_opts.solvers["solve_agent_problem_ipp_mppdc_mccormic_lower"],
+    )
+    "Solve it with every dual in `MCCORMICK_TERMS` between `low` and `high`, functions of its term and index."
+    function best_objective(low, high)
+        for term in HEM.MCCORMICK_TERMS, i in Iterators.product(
+            model_data.index_y, getfield(ipp, term.index), model_data.index_z, model_data.index_d, model_data.index_t,
+        )
+            x = lower_dual[Symbol(term.name, "_lower")][i[1], :ipp1, i[2:end]...]
+            set_lower_bound(x, low(term, i))
+            set_upper_bound(x, high(term, i))
+        end
+        optimize!(lower_dual)
+        @test termination_status(lower_dual) == OPTIMAL
+        return objective_value(lower_dual)
+    end
+    # every mix of the highest and lowest prices across the day
+    times = model_data.index_t.elements
+    for ends in Iterators.product(fill((:L, :U), length(times))...)
+        for z in model_data.index_z, d in model_data.index_d, (t, side) in zip(times, ends)
+            price = getfield(bounds.price, side)(Symbol(2022), z, d, t)
+            fix(lower_dual[:miu_lower][Symbol(2022), z, d, t], price * model_data.omega(d) * SMALL_WM_DELTA_T; force = true)
+        end
+        unbounded = best_objective((term, i) -> 0.0, (term, i) -> 1e9)
+        bounded = best_objective((term, i) -> bounds.windows[term.name].L(i...), (term, i) -> bounds.windows[term.name].U(i...))
+        @test bounded ≈ unbounded rtol = 1e-6
+    end
+end
+
+@testset "a storage dual can be the whole price, not just a difference between prices" begin
+    # Storage starts the day with more energy than it can sell, so stored energy is worth 0
+    case = small_wm_case()
+    (; ipp, model_data) = case
+    start_year!(case, 2021)
+    ipp.stor_duration_existing(:battery, :) .= 40.0  # hours
+    for z in model_data.index_z, d in model_data.index_d
+        ipp.initial_energy_existing_my(Symbol(2021), :ipp1, :battery, z, d, :) .= 400.0  # MWh
+    end
+    lower = solve_lower(case)
+    bounds = HEM.mccormick_bounds(lower, ipp, :ipp1, model_data, SMALL_WM_DELTA_T; rule = "price", size = 0.02)
+    (; prices, storage) = HEM.lower_level_duals(lower, ipp, :ipp1, model_data, SMALL_WM_DELTA_T)
+    y, z, d, t = Symbol(2021), :z1, :d1, :t24
+    @test prices[y, z, d, t] ≈ 30
+    @test minimum(prices[y, z, d, tt] for tt in model_data.index_t) > 1  # so the spread isn't from a price of 0
+    per_mwh(name) = storage[name](y, :battery, z, d, t) / (model_data.omega(d) * SMALL_WM_DELTA_T)
+    @test per_mwh(:theta_E_discharge) + per_mwh(:kappa_E) / 0.85 ≈ 30
+    @test HEM.largest_price_spread(bounds.price, model_data, y, z, d) ≈ 30 * 1.02
+end
+
 @testset "the bounds leave room for the prices and duals of a nearby plan: $year" for year in 2021:2023
     case = small_wm_case()
     (; ipp, model_data) = case

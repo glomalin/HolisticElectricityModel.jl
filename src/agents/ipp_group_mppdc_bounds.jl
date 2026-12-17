@@ -58,9 +58,11 @@ The range each zone's price can move in, in each hour, as a `DualWindow` in \$/M
   (see `supply_curve_range`), plus a margin of `size` or `SUPPLY_CURVE_MARGIN`, whichever is smaller.
   This covers the price's jump to the next unit's cost.
 
-Some prices are higher or lower than any unit, storage or `always` balance slack can set (see `price_limits`).
-They come from a shortage or surplus, which only a `lower_only` slack can serve, and the upper level doesn't have
-those. So with either rule, such a price starts from the nearest limit instead:
+A range always includes the hour's price, except when that price comes from a shortage or surplus: one that no
+unit, storage or `always` balance slack can set (see `starting_price`). Only a `lower_only` slack sets such a price,
+or capacity that only just meets load, where any higher price is also optimal. The upper level doesn't have the
+`lower_only` slacks, so it has to be able to leave that price behind. With either rule, its range starts from the
+nearest price that can be set instead:
 - a shortage price can fall as far as the cost of the costliest unit running, or further by the `supply_curve` rule;
 - a surplus price can rise as far as the cost of the cheapest unit with spare output, or further by that rule.
 
@@ -78,8 +80,7 @@ function price_ranges(lower, prices, ipp, model_data; rule, size)
     for y in model_data.index_y
         units = Dict(z => zone_units(ipp, model_data, y, z) for z in model_data.index_z)
         floor, cap = price_limits(lower, units, model_data)
-        # Storage can charge at the cap, and its losses then set a higher price when it discharges.
-        shortage_above = cap / lowest_round_trip_efficiency(ipp, y, model_data)
+        rte = lowest_round_trip_efficiency(ipp, y, model_data)
         for d in model_data.index_d
             curves = Dict(
                 (z, t) => supply_curve(lower, units[z], d, t) for z in model_data.index_z, t in model_data.index_t
@@ -90,17 +91,17 @@ function price_ranges(lower, prices, ipp, model_data; rule, size)
                 # Zones with the same price act as one market, so their units share a supply curve.
                 market = [zz for zz in model_data.index_z if abs(prices[y, zz, d, t] - price) < SAME_PRICE_TOL]
                 curve = reduce(vcat, curves[zz, t] for zz in market)
-                start = price > shortage_above ? cap : max(price, floor)
+                start = starting_price(price, floor, cap, rte)
 
                 low, high = if rule == "supply_curve"
                     # in an hour with little output, change supply by a share of the day's mean
                     mean_output = sum(hourly_output(market, tt) for tt in model_data.index_t) / length(model_data.index_t)
                     change = size * max(hourly_output(market, t), mean_output)
                     supply_curve_range(curve, start, change, floor, cap)
-                elseif start != price # a shortage or surplus
+                elseif start != price # a shortage or surplus price: from its limit to what a unit can set
                     min(start, costliest_used(curve, start)), max(start, cheapest_spare(curve, start))
                 else
-                    price, price
+                    price, price # the margin below is the whole range
                 end
                 # these can be negative: floor is, with production tax credits or a cost of curtailment
                 L(y, z, d, t, :) .= low - widen(low)
@@ -168,6 +169,20 @@ function price_limits(lower, units, model_data)
     # a slack that adds supply sets a price of its cost, and one that removes it, of minus its cost
     slack_prices = [s.sign * s.cost for s in lower.ext[:balance_slacks] if s.mode == "always"]
     return extrema(vcat(costs, slack_prices))
+end
+
+"""
+The price (\$/MWh) an hour's range starts from: its `price`, or if that comes from a shortage or surplus, the
+nearest of the limits `floor` and `cap` (see `price_limits`).
+
+Storage can set prices a little outside the limits. With round-trip efficiency `rte`, energy it charges at one price
+is worth `1 / rte` times that when it discharges. So if the price in one of the two hours is at a limit, the price in
+the other can be `rte` or `1 / rte` times it. (For a negative `floor`, it's `1 / rte` that gives the lower price.)
+"""
+function starting_price(price, floor, cap, rte)
+    price < min(floor * rte, floor / rte) - SAME_PRICE_TOL && return floor
+    price > max(cap * rte, cap / rte) + SAME_PRICE_TOL && return cap
+    return price
 end
 
 "The lowest round-trip efficiency, as a fraction, of any storage in year `y` (1 if there is none)."
@@ -253,17 +268,27 @@ end
 """
 Bounds on the dual of a limit on storage, as a `DualWindow`, set around its value in `duals`.
 
-These follow from the lower level's dual-feasibility constraints (`Eq_dual_feasible_discharge_E`, ...). With
-`P` the price in an hour, `V` the value of stored energy and `rte` the round-trip efficiency, the duals cover
-what storage earns per MWh:
-- discharging: `P - V / rte`
-- charging: `V - P`
+What the duals are. `P` is the price in an hour, `V` the value of a stored MWh then (minus the dual `psi` of the
+stored-energy balance), and `rte` the round-trip efficiency. In \$/MWh, the lower level's dual-feasibility
+constraints are:
+- `Eq_dual_feasible_discharge`: the duals of the limits on discharge (`theta_discharge`, `pi_discharge`,
+  `kappa / rte`) add up to at least `P - V / rte`: the price, less the value of the energy it takes out.
+- `Eq_dual_feasible_charge`: those on charge (`theta_charge`, `pi_charge`, `kappa`) add up to at least `V - P`:
+  the value of the energy it stores, less the price paid.
+- `Eq_dual_feasible_energy`: `theta_energy`, for the limit on stored energy, is at least the rise in `V` from this
+  hour to the next, plus the next hour's `pi_discharge` and less its `pi_charge`.
 
-`V` is set by the day's prices: what the energy cost to store, or what it will earn. So:
-- if each price moves by at most `change`, so does `V`, and a dual moves by at most `(1 + 1 / rte) * change`;
-- a dual is at most the day's price spread, divided by `rte` because `V` can be negative when prices are.
+So each dual is what one more MW (or MWh) of room would earn, and 0 where that's a loss.
 
-A new plan can also change how storage runs, and so which prices set `V`. The first bound doesn't cover that.
+From there to the bounds. `V` is itself set by one of the day's prices: what the energy cost to store, or what it
+will earn (`rte * P`).
+- If each price moves by at most `change`, so does `V`. Then `V - P` moves by at most `2 * change`, and `P - V / rte`
+  by at most `(1 + 1 / rte) * change`. The second is larger, so it's used for every term.
+- `V` is also 0 where storing one more MWh earns nothing. So `V` is between the lowest price, or 0 if that's lower,
+  and the highest. No dual is more than that spread, divided by `rte` because `V` can be negative when prices are.
+
+A new plan can also change how storage runs, and so which price sets `V`. The first bound doesn't cover that.
+The tests check the expressions, and that the bounds hold an optimal set of duals at random prices in the ranges.
 """
 function storage_window(term, lower, duals, ranges, ipp, model_data, delta_t)
     L = mccormick_param("$(term.name)_L", term, ipp, model_data)
@@ -274,6 +299,7 @@ function storage_window(term, lower, duals, ranges, ipp, model_data, delta_t)
         rte = lowest_round_trip_efficiency(ipp, y, model_data)
         # from $/MWh to the dual's units: limits on stored energy are per MWh, the others per MW
         scale = model_data.omega(d) * (is_energy_dual(term) ? 1 : delta_t)
+        # the factor for discharge, which is larger than the one for charge (see above)
         change = scale * (1 + 1 / rte) * largest_price_change(duals.prices, ranges, model_data, y, z, d)
         most = scale * largest_price_spread(ranges, model_data, y, z, d) / rte
         for s in getfield(ipp, term.index), t in model_data.index_t
@@ -296,7 +322,13 @@ function largest_price_change(prices, ranges, model_data, y, z, d)
     end
 end
 
-"The largest difference (\$/MWh) the ranges allow between day `d`'s prices in zone `z`, or between a price and 0."
+"""
+The largest difference (\$/MWh) the ranges allow between day `d`'s prices in zone `z`, or between a price and 0.
+
+A dual can be a price less the value of stored energy, and that value can be 0 however high the day's prices are: for
+energy that storage starts the day with and can't all sell, or for storage with no capacity. So 0 counts as one of
+the prices. If every price is \$30 to \$40, the spread is \$40, not \$10.
+"""
 function largest_price_spread(ranges, model_data, y, z, d)
     highest = maximum(ranges.U(y, z, d, t) for t in model_data.index_t)
     lowest = minimum(ranges.L(y, z, d, t) for t in model_data.index_t)

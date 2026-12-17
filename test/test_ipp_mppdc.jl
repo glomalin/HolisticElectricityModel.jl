@@ -287,6 +287,26 @@ end
     @test countlines(path) == n > 100
 end
 
+@testset "starting_price: prices that only a shortage or surplus sets start from a limit" begin
+    # units and slacks set prices of -20 to 40; storage losses (rte 0.8) stretch that to -25 to 50
+    start(price) = HEM.starting_price(price, -20.0, 40.0, 0.8)
+    @test start.([-25.0, -20.0, 0.0, 40.0, 50.0]) == [-25.0, -20.0, 0.0, 40.0, 50.0]
+    @test start.([-25.1, 50.1, 10_000.0]) == [-20.0, 40.0, 40.0]
+    # above 0, losses lower the price by charging: at 10, a surplus hour can be worth 8
+    @test HEM.starting_price.([8.0, 7.9], 10.0, 40.0, 0.8) == [8.0, 10.0]
+end
+
+@testset "costliest_used and cheapest_spare" begin
+    # cost, used and spare; the last two have no capacity
+    curve = [
+        (cost = 10.0, used = 50.0, spare = 0.0), (cost = 30.0, used = 10.0, spare = 20.0), (cost = 20.0, used = 40.0, spare = 5.0),
+        (cost = 0.0, used = 0.0, spare = 0.0), (cost = 99.0, used = 1e-9, spare = 1e-9),
+    ]
+    @test HEM.costliest_used(curve, -1.0) == 30.0
+    @test HEM.cheapest_spare(curve, -1.0) == 20.0
+    @test HEM.costliest_used(curve[4:5], -1.0) == HEM.cheapest_spare(curve[4:5], -1.0) == -1.0
+end
+
 @testset "supply_curve_range" begin
     # 100 MW in use out of 180; the limits on any price are -5 and 90
     curve = [
