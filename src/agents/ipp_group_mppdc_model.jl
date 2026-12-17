@@ -968,16 +968,19 @@ end
 The upper-level (MPPDC) WMDER_IPP for IPP `p_star`: its capacity decisions, the lower level's primal
 and dual constraints with strong duality, McCormick envelopes for the bilinear dual × capacity
 terms, and the capacity-market and RPS constraints. `bounds` are the bounds on the prices and the
-terms' duals (see `mccormick_bounds`); `slacks` are the balance slacks (see `balance_slacks`).
+terms' duals (see `mccormick_bounds`); `slacks` are the balance slacks (see `balance_slacks`). With
+`held_plan`, an earlier solved upper level, the envelopes are drawn around its plan (see
+`hold_capacity_bounds!`), so only that plan is feasible.
 """
 function ipp_cap_upper(
     bounds::DualBounds, slacks, ipp, ipp_opts, p_star, model_data, delta_t,
     regulator, customers, der_aggregator, green_developer;
-    max_build=500.0, constraint_scaling = 1.0
+    max_build=500.0, constraint_scaling = 1.0, held_plan = nothing
 )
     WMDER_IPP = get_new_jump_model(ipp_opts.solvers["solve_agent_problem_ipp_mppdc"])
 
     capacity_bounds = cumulative_capacity_bounds(ipp, p_star, model_data, max_build)
+    isnothing(held_plan) || hold_capacity_bounds!(capacity_bounds, held_plan, model_data)
     add_upper_variables!(WMDER_IPP, ipp, p_star, model_data, capacity_bounds)
     bound_prices!(WMDER_IPP, bounds.price, model_data, delta_t)
     set_upper_parameters!(ipp, model_data, regulator, customers, der_aggregator)

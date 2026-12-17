@@ -8,7 +8,7 @@
 # 3. From those ranges, set the bounds on the duals of the limits on generation (generator_window) and
 #    storage (storage_window).
 #
-# cumulative_capacity_bounds sets the bounds on capacity.
+# cumulative_capacity_bounds sets the bounds on capacity, and hold_capacity_bounds! narrows them to one plan.
 # In each section, the main function comes first and its helpers follow in the order it calls them.
 
 # ---- Bounds on the duals ----
@@ -444,6 +444,36 @@ function cumulative_capacity_bounds(ipp, p_star, model_data, max_build)
         :x_stor_R => (X_stor_R_mce_L, X_stor_R_mce_U),
         :x_stor_C => (X_stor_C_mce_L, X_stor_C_mce_U),
     )
+end
+
+"""
+How far (MW) each retirement and build can be from a plan that's held. It's a precaution: a plan that only just meets
+load can be short by rounding added up over constraints, as the lower level has been (see
+`lower_retry_feasibility_tol`), and the upper level has no lost load to cover it. The small test case solves without it.
+"""
+const HELD_PLAN_TOL = 1e-3
+
+"The range (MW) a retirement or build of `mw` can move in when its plan is held."
+held_range(mw) = (max(0.0, mw - HELD_PLAN_TOL), max(0.0, mw) + HELD_PLAN_TOL)
+
+"""
+Narrow `capacity_bounds` (see `cumulative_capacity_bounds`) to the plan in the solved upper level `plan`, give or
+take `HELD_PLAN_TOL`.
+
+A McCormick envelope is exact when one of its two factors is fixed, and its error grows with the ranges of both. So
+with these bounds the products of duals and capacity are almost exact, however wide the bounds on the duals are.
+"""
+function hold_capacity_bounds!(capacity_bounds, plan, model_data)
+    for (name, (L, U)) in capacity_bounds
+        mw = plan[name]
+        for y in model_data.index_y, k in axes(mw, 2), z in axes(mw, 3)
+            so_far = [held_range(value(mw[yy, k, z])) for yy in model_data.index_y if model_data.year(yy) <= model_data.year(y)]
+            high = min(U(y, k, z), sum(last, so_far))
+            U(y, k, z, :) .= high
+            L(y, k, z, :) .= min(high, sum(first, so_far))
+        end
+    end
+    return capacity_bounds
 end
 
 """

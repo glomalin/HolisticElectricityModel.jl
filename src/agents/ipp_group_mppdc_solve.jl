@@ -184,7 +184,7 @@ function solve_upper(problem, bounds; plan = nothing)
     slacks = balance_slacks(settings, ipp, model_data, agents...; with_lower_only = false)
     upper = ipp_cap_upper(
         bounds, slacks, ipp, ipp_opts, p_star, model_data, delta_t, regulator, agents...;
-        max_build = settings.max_build,
+        max_build = settings.max_build, held_plan = plan,
     )
     if !isnothing(plan)
         hold_plan!(upper, plan)
@@ -199,21 +199,14 @@ end
 "The variables of p_star's plan in the upper level: what it retires and builds each year. The other IPPs' plans are fixed inputs."
 const PLAN_VARIABLES = (:x_R, :x_C, :x_stor_R, :x_stor_C)
 
-"""
-How far (MW) `hold_plan!` lets each retirement and build move. It's a precaution: a plan that only just meets load can
-be short by rounding added up over constraints, as the lower level has been (see `lower_retry_feasibility_tol`),
-and the upper level has no lost load to cover it. The small test case solves without it.
-"""
-const HELD_PLAN_TOL = 1e-3
-
-"Hold the plan in `upper` to the one in the solved upper level `plan`."
+"Hold each year's plan in `upper` to the one in the solved upper level `plan` (see `held_range`)."
 function hold_plan!(upper, plan)
     for name in PLAN_VARIABLES, i in eachindex(upper[name])
         # already fixed at 0: what p_star can't retire (nuclear, and the DER aggregator's PV and storage)
         is_fixed(upper[name][i]) && continue
-        mw = value(plan[name][i])
-        set_lower_bound(upper[name][i], max(0.0, mw - HELD_PLAN_TOL))
-        set_upper_bound(upper[name][i], max(0.0, mw) + HELD_PLAN_TOL)
+        low, high = held_range(value(plan[name][i]))
+        set_lower_bound(upper[name][i], low)
+        set_upper_bound(upper[name][i], high)
     end
     return
 end

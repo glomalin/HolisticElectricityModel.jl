@@ -330,6 +330,14 @@ mppdc_problem(case, year) = (;
         @test ipp.LMP_my(y, z, d, t) ≈ price atol = 0.02 * max(abs(price), 10) + 1e-3
     end
 
+    # With the plan held, the envelopes are drawn around it, so the gap is almost 0, even with loose price bounds.
+    # Without that, it's about 0.3% with the confirming solve's bounds and 5% with these.
+    loose = HEM.mccormick_bounds(best.lower, ipp, :ipp1, model_data, SMALL_WM_DELTA_T; rule = "price", size = 0.3, best.duals)
+    for upper in (last(problem.jump_model), HEM.solve_upper(problem, loose; plan = best.upper))
+        gap = HEM.ipp_calc_duality_gap(upper, ipp, :ipp1, model_data, SMALL_WM_DELTA_T, other_agents(case)...)
+        @test gap.relative ≈ 0 atol = 1e-4
+    end
+
     # a plan that can't meet load isn't a candidate, however profitable
     short = merge(best, (; meets_load = false, profit = Inf))
     @test HEM.confirm_plan(problem, [short, tries...]) === best
@@ -370,11 +378,14 @@ end
         @test_throws r"did not solve in any of 2 tries" HEM.decide_plan(mppdc_problem(case, 2021))
     end
 
-    # no gap is acceptable, so each plan is tried with wider bounds, and then the next plan is
-    case = small_wm_case(; preferred_duality_gap = 1e-12, acceptable_duality_gap = 1e-12, absolute_duality_gap = 0.0)
+    # No plan solves near prices of $10, which don't cover gas's cost. So each plan is tried with wider bounds,
+    # and then the next plan is.
+    case = small_wm_case()
     start_year!(case, 2022)
     problem = mppdc_problem(case, 2022)
-    tries = HEM.decide_plan(problem)
+    tries = map(HEM.decide_plan(problem)) do t
+        merge(t, (; duals = HEM.LowerLevelDuals(Dict(i => 10.0 for i in keys(t.duals.prices)), t.duals.storage)))
+    end
     first_, second = sort(tries; by = t -> -t.profit)
     attempts = [(:warn, Regex("try $(t.number)'s plan \\(bound size $(size),")) for t in (first_, second) for size in (0.02, 0.04, 0.08)]
     @test_logs attempts... match_mode = :any begin
