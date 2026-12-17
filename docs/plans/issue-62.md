@@ -20,8 +20,8 @@ In WM runs (`IPPOptions{MPPDCMERTransStorage}`), the MPPDC upper level in `solve
 | Lost load and curtailment in the dispatch both levels share | #80, merged | before the Years PR; changes results, so its own PR (step 3, item 2, moved earlier; see "Lost load and curtailment" below) |
 | Build both levels from the same years and data | #81, merged | changes results from the second year on, as expected (integration runs: jobs 20379839, 20379840; see "Years" below) |
 | Small WM test case | #82, merged | `test/small_wm_case.jl`: made-up inputs, solved with open-source solvers in the test suite. Tests that the lower level's solution is feasible in the upper level, and does a full run |
-| Best duality gap shared across IPPs and equilibrium iterations (#71) | #84, in review | changes results only with `max_iterations > 1` (see "Repeated equilibrium iterations" below); integration check identical, job 20397302 |
-| 3a. Decide the IPP's plan with loose bounds, confirm it with tight ones | in review | changes WM results (see "Deciding and confirming the plan" below) |
+| Best duality gap shared across IPPs and equilibrium iterations (#71) | #84, merged | changes results only with `max_iterations > 1` (see "Repeated equilibrium iterations" below); integration check identical, job 20397302 |
+| 3a. Decide the IPP's plan with loose bounds, confirm it with tight ones | #85, in review | changes WM results (see "Deciding and confirming the plan" below) |
 | 3b. Robustness: what is left of the failing years | not started | after 3a's runs through 2030 (step 3 below) |
 | Capacity the model builds can never be retired | #70 | issue; formulation change, outside #62 |
 | Storage as a subset of one technology set, instead of separate variables | #76 | issue; after #62. 2b's shared dispatch builder takes existing and new storage as two entries of one storage loop, a step towards it |
@@ -161,7 +161,7 @@ The bounds on the upper level's duals did two jobs that pull apart. Loose bounds
 
 **The bounds.** They used to be a percentage of each dual separately, and `[0, 100]` in \$/MW totals where a dual was 0. Now each hour has a price range, the price itself is bounded, and a generator's dual is bounded by its margin (price less cost) at the ends of the range. Prices can fall out of shortage but not go above what the costliest unit's cost allows. Two rules set the range (`bound_rule`):
 
-- `supply_curve` (default): how far the price moves along the supply curve if a fraction of supply is retired or built, so it covers the jump to the next unit's cost.
+- `supply_curve` (default, until the rules are compared under net billing): how far the price moves along the supply curve if a fraction of supply is retired or built, so it covers the jump to the next unit's cost.
 - `price`: a percentage of the price.
 
 **Why these defaults.** On the small case extended to 2021–2026, with load growing 2% or 8% of 2021's load a year, compared with the best plan a local search found (which may not be the best there is):
@@ -203,6 +203,19 @@ The comparison under "Why these defaults" has the same weakness.
 
 - VIU also turns over a third of the fleet in 2021 (10.2 GW built, 10.7 GW retired), as the model adjusts from the input fleet.
 - WM's `max_build` of 500 MW per technology and zone binds, and VIU has no such limit. In the 349f957 WM run, onshore wind builds exactly 500 MW in all six zones in 2021.
+
+**First BA runs** (828745f, retail credit for excess PV, through 2030; details on #85). With `price` bounds, every year solved. The two `supply_curve` runs stopped in 2025 because no plan could be confirmed, though the gaps were only \$6–11M.
+
+- *Why.* The gap was judged only as a fraction of the lower level's cost, which is net of tax credits. That cost falls from about \$1.7B in 2021 to near zero in 2025, and is negative after that.
+- *Fix.* A gap of at most `absolute_duality_gap` (\$0.25 per MWh of customers' load, about 1% of 2025's average price) is now accepted, whatever it is as a fraction. The rejected 2025 plans were at \$0.02–0.11/MWh, and the failures with the old bounds that weren't from this, at \$0.8–0.9/MWh. The fractions (5% and 20%) stay.
+- *Which rule.* Both stay for now. `price` did better here, but that's one case, with full retail credit. Compare them under net billing (`ExcessMarginalCost`), where customers adopt about 40% as much PV over 2021–2025. Net billing is also part of the test scenarios from here on.
+
+**`max_build`: to be replaced.** It does two jobs:
+
+- *A bound the McCormick envelopes need.* Each envelope spans p_star's capacity from 0 to its upper bound, and the wider it is, the looser the relaxation. This one shouldn't limit the plan.
+- *A limit on how fast the IPP can build.* 500 MW is 57% of the smallest zone's 2021 peak load and 6% of the largest's. In the `price` run above, 37% of new generation and 30% of new storage is in technology-zones at the limit. VIU has none, and builds up to 3,000 MW of one technology in one zone in a year.
+
+Options are on #85; nothing is decided yet.
 
 ### Step 3: robustness
 
